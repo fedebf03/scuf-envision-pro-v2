@@ -243,6 +243,35 @@ impl Action {
     }
 }
 
+/// Controller hardware settings. `None` = leave whatever the controller has.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSettings {
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    /// 0-100 %.
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    /// Left/right motor scale, 0-100 %. Always sent on connect (100/100 when unset) because the mode change resets it.
+    #[serde(default)]
+    pub rumble: Option<[u8; 2]>,
+    /// Left/right stick response curve preset (1 Exponential, 2 Linear, 3 Dynamic, 4 Aggressive).
+    #[serde(default)]
+    pub stick_curve: Option<[u8; 2]>,
+    /// Left/right stick deadzone [min, max] in %.
+    #[serde(default)]
+    pub stick_deadzone: Option<[[u8; 2]; 2]>,
+    /// Left/right trigger deadzone [min, max] in %.
+    #[serde(default)]
+    pub trigger_deadzone: Option<[[u8; 2]; 2]>,
+    #[serde(default)]
+    pub eco: Option<bool>,
+    /// Auto power-off in minutes, 0 = never.
+    #[serde(default)]
+    pub auto_off_min: Option<u32>,
+}
+
+pub const CURVES: [(u8, &str); 4] = [(1, "Exponencial"), (2, "Lineal"), (3, "Dinámica"), (4, "Agresiva")];
+
 /// A macro stored in the library, reusable across buttons and profiles.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedMacro {
@@ -357,6 +386,8 @@ pub struct Config {
     pub active_profile: usize,
     #[serde(default)]
     pub library: Vec<SavedMacro>,
+    #[serde(default)]
+    pub device: DeviceSettings,
     #[serde(default = "yes")]
     pub auto_switch: bool,
     /// While any of these processes runs, the app releases the controller completely.
@@ -449,6 +480,7 @@ impl Default for Config {
             }],
             active_profile: 0,
             library,
+            device: DeviceSettings::default(),
             auto_switch: true,
             protected_games: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             start_with_windows: false,

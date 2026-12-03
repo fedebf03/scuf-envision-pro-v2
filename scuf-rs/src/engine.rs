@@ -1,7 +1,7 @@
 //! Background thread that owns the controller: connects, reads paddles, runs the machine and injects.
 //! It releases the controller (hardware mode) whenever macros are off, a protected game runs or iCUE is open.
 
-use crate::config::{self, Config, Output};
+use crate::config::{self, Config, DeviceSettings, Output};
 use crate::device::{self, Pad};
 use crate::machine::Machine;
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
@@ -44,6 +44,95 @@ pub struct Status {
     pub output: Output,
     pub error: Option<String>,
     pub processes: Vec<String>,
+    pub device: Option<DeviceInfo>,
+}
+
+/// What the controller reports about itself (read on connect).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceInfo {
+    pub firmware: Option<String>,
+    /// Battery %, if the controller reports it.
+    pub battery: Option<u32>,
+    /// Current values of the configurable properties (prop id, value).
+    pub props: Vec<(u8, u32)>,
+}
+
+impl DeviceInfo {
+    pub fn prop(&self, id: u8) -> Option<u32> {
+        self.props.iter().find(|(p, _)| *p == id).map(|(_, v)| *v)
+    }
+}
+
+/// Properties shown in the Control page.
+const READ_PROPS: [u8; 15] = [
+    0x02, 0x0b, 0x0d, 0x0e, 0x7a, 0x7b, 0x7c, 0x7d, 0x80, 0x81, 0xdb, 0xdc, 0xdd, 0xde, 0x84,
+];
+
+fn read_info(pad: &Pad) -> DeviceInfo {
+    let firmware = pad
+        .get_prop(0x13)
+        .map(|v| format!("{}.{}.{}", v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff));
+    DeviceInfo {
+        firmware,
+        battery: pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10),
+        props: READ_PROPS
+            .iter()
+            .filter_map(|&p| pad.get_prop(p).map(|v| (p, v)))
+            .collect(),
+    }
+}
+
+/// Writes the settings that differ from `old`. Rumble is always (re)sent when it changes.
+fn apply_settings(pad: &Pad, new: &DeviceSettings, old: &DeviceSettings) {
+    if new.color != old.color
+        && let Some(c) = new.color
+    {
+        let _ = pad.set_color(c);
+    }
+    if new.brightness != old.brightness
+        && let Some(b) = new.brightness
+    {
+        // iCUE uses 660 as 100 %.
+        let _ = pad.set_prop(0x02, b.min(100) as u32 * 660 / 100, 2);
+    }
+    if new.rumble != old.rumble {
+        let [l, r] = new.rumble.unwrap_or([100, 100]);
+        let _ = pad.set_prop(0x84, l.min(100) as u32, 1);
+        let _ = pad.set_prop(0x85, r.min(100) as u32, 1);
+    }
+    if new.stick_curve != old.stick_curve
+        && let Some([l, r]) = new.stick_curve
+    {
+        let _ = pad.set_prop(0x80, l as u32, 1);
+        let _ = pad.set_prop(0x81, r as u32, 1);
+    }
+    if new.stick_deadzone != old.stick_deadzone
+        && let Some([[lmin, lmax], [rmin, rmax]]) = new.stick_deadzone
+    {
+        for (prop, v) in [(0x7c, lmin), (0xdd, lmax), (0x7d, rmin), (0xde, rmax)] {
+            let _ = pad.set_prop(prop, v.min(100) as u32, 1);
+        }
+    }
+    if new.trigger_deadzone != old.trigger_deadzone
+        && let Some([[lmin, lmax], [rmin, rmax]]) = new.trigger_deadzone
+    {
+        for (prop, v) in [(0x7a, lmin), (0xdb, lmax), (0x7b, rmin), (0xdc, rmax)] {
+            let _ = pad.set_prop(prop, v.min(100) as u32, 1);
+        }
+    }
+    if new.eco != old.eco
+        && let Some(e) = new.eco
+    {
+        let _ = pad.set_prop(0x0b, e as u32, 1);
+    }
+    if new.auto_off_min != old.auto_off_min
+        && let Some(m) = new.auto_off_min
+    {
+        let _ = pad.set_prop(0x0d, (m > 0) as u32, 1);
+        if m > 0 {
+            let _ = pad.set_prop(0x0e, m * 60_000, 4);
+        }
+    }
 }
 
 pub struct Engine {
@@ -95,11 +184,24 @@ struct Connection {
     stop: Arc<AtomicBool>,
     reader: JoinHandle<()>,
     last_keepalive: Instant,
+    last_battery: Instant,
+    applied: DeviceSettings,
+    info: DeviceInfo,
 }
 
 impl Connection {
-    fn open(input: Sender<Input>) -> std::io::Result<Connection> {
+    fn open(input: Sender<Input>, settings: &DeviceSettings) -> std::io::Result<Connection> {
         let (pad, reader) = Pad::open()?;
+        // Pad::open already set rumble to 100/100.
+        apply_settings(
+            &pad,
+            settings,
+            &DeviceSettings {
+                rumble: Some([100, 100]),
+                ..Default::default()
+            },
+        );
+        let info = read_info(&pad);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let reader = std::thread::Builder::new().name("reader".into()).spawn(move || {
@@ -116,6 +218,9 @@ impl Connection {
             stop,
             reader,
             last_keepalive: Instant::now(),
+            last_battery: Instant::now(),
+            applied: settings.clone(),
+            info,
         })
     }
 
@@ -170,7 +275,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         } else if conn.is_none() && last_attempt.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             last_attempt = Some(Instant::now());
             if device::is_present() {
-                match Connection::open(in_tx.clone()) {
+                match Connection::open(in_tx.clone(), &config.device) {
                     Ok(c) => {
                         conn = Some(c);
                         error = None;
@@ -205,6 +310,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             output: last_sent,
             error: error.clone(),
             processes: processes.clone(),
+            device: conn.as_ref().map(|c| c.info.clone()),
         };
         {
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,6 +336,13 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     profile = profile.min(config.profiles.len() - 1);
                     machine = Machine::new(&config.profiles[profile], &button_bits(&config));
                     machine.input(extra, Instant::now());
+                    if let Some(c) = conn.as_mut()
+                        && c.applied != config.device
+                    {
+                        apply_settings(&c.pad, &config.device, &c.applied);
+                        c.applied = config.device.clone();
+                        c.info = read_info(&c.pad);
+                    }
                 }
                 Ok(Cmd::Processes { names, foreground: fg }) => {
                     protected = names
@@ -273,7 +386,15 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             }
             if c.last_keepalive.elapsed() >= Duration::from_secs(5) {
                 let _ = c.pad.keepalive();
+                // Software mode does not keep the light bar color on its own; refresh it.
+                if let Some(color) = c.applied.color {
+                    let _ = c.pad.set_color(color);
+                }
                 c.last_keepalive = Instant::now();
+            }
+            if c.last_battery.elapsed() >= Duration::from_secs(60) {
+                c.info.battery = c.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
+                c.last_battery = Instant::now();
             }
         }
     }

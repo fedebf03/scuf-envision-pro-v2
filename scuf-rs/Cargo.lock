@@ -1556,6 +1556,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2675,6 +2677,8 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui",
+ "image",
+ "miniz_oxide 0.9.1",
  "rfd",
  "serde",
  "serde_json",

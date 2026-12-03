@@ -1,0 +1,280 @@
+//! "Control" page: controller info and hardware settings (light bar, rumble, sticks, triggers, power).
+//! Every section starts as "sin modificar" and only writes to the controller once enabled.
+
+use super::theme::{self, icons};
+use super::{App, widgets};
+use crate::config::{CURVES, DeviceSettings};
+use crate::engine::{DeviceInfo, Link, Status};
+use egui::{RichText, Ui};
+
+const FACTORY_STICK_DZ: [u8; 2] = [5, 5];
+const FACTORY_TRIGGER_DZ: [u8; 2] = [2, 2];
+const FACTORY_CURVE: u8 = 2;
+const SWATCHES: [[u8; 3]; 8] = [
+    [34, 211, 238],
+    [59, 130, 246],
+    [168, 85, 247],
+    [236, 72, 153],
+    [239, 68, 68],
+    [249, 115, 22],
+    [234, 179, 8],
+    [34, 197, 94],
+];
+
+fn header(ui: &mut Ui, icon: &str, title: &str, custom: &mut bool) -> bool {
+    let before = *custom;
+    ui.horizontal(|ui| {
+        ui.label(theme::icon(icon, 18.0).color(theme::ACCENT));
+        ui.label(theme::bold(title, 17.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::toggle(ui, custom);
+            ui.label(RichText::new(if *custom { "Personalizado" } else { "Sin modificar" }).color(theme::WEAK));
+        });
+    });
+    *custom != before
+}
+
+fn current(ui: &mut Ui, text: String) {
+    ui.label(
+        RichText::new(format!("Valor actual del control: {text}"))
+            .small()
+            .color(theme::WEAK),
+    );
+}
+
+fn curve_name(v: u32) -> String {
+    CURVES
+        .iter()
+        .find(|(id, _)| *id as u32 == v)
+        .map(|(_, n)| n.to_string())
+        .unwrap_or(if v == 0 { "Personalizada".into() } else { format!("{v}") })
+}
+
+fn pct_slider(ui: &mut Ui, v: &mut u8, label: &str) {
+    ui.add(egui::Slider::new(v, 0..=100).suffix(" %").text(label));
+}
+
+fn get(info: Option<&DeviceInfo>, prop: u8) -> Option<u32> {
+    info.and_then(|i| i.prop(prop))
+}
+
+pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
+    theme::page_header(ui, "Control", "Información y ajustes de hardware del SCUF.");
+    let info = status.device.as_ref();
+    let connected = status.link == Link::Connected;
+
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            for (icon, label, value) in [
+                (
+                    icons::INFO,
+                    "Firmware",
+                    info.and_then(|i| i.firmware.clone()).unwrap_or_else(|| "—".into()),
+                ),
+                (
+                    icons::BATTERY,
+                    "Batería",
+                    info.and_then(|i| i.battery).map_or("—".into(), |b| format!("{b} %")),
+                ),
+                (
+                    icons::GAME,
+                    "Conexión",
+                    if connected {
+                        "Cable USB".into()
+                    } else {
+                        "Sin conexión".into()
+                    },
+                ),
+            ] {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::icon(icon, 15.0).color(theme::ACCENT));
+                        ui.label(RichText::new(label).color(theme::WEAK));
+                    });
+                    ui.label(theme::bold(value, 20.0));
+                });
+                ui.add_space(40.0);
+            }
+        });
+        if !connected {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Los ajustes se aplican cuando el control está conectado y las macros activas.")
+                    .color(theme::WARN),
+            );
+        }
+    });
+    ui.add_space(12.0);
+
+    let d: &mut DeviceSettings = &mut app.config.device;
+    ui.columns(2, |cols| {
+        // Left column: light, rumble, power.
+        let ui = &mut cols[0];
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut custom = d.color.is_some() || d.brightness.is_some();
+            if header(ui, icons::LIGHT, "Iluminación", &mut custom) {
+                if custom {
+                    d.color = Some(SWATCHES[0]);
+                    let b = get(info, 0x02).map_or(100, |raw| (raw * 100 / 660).min(100) as u8);
+                    d.brightness = Some(b);
+                } else {
+                    d.color = None;
+                    d.brightness = None;
+                }
+            }
+            if let (Some(color), Some(bright)) = (d.color.as_mut(), d.brightness.as_mut()) {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(color);
+                    for s in SWATCHES {
+                        let c = egui::Color32::from_rgb(s[0], s[1], s[2]);
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 11.0, c);
+                        if *color == s {
+                            ui.painter().circle_stroke(r.center(), 12.5, egui::Stroke::new(2.0, theme::TEXT));
+                        }
+                        if resp.clicked() {
+                            *color = s;
+                        }
+                    }
+                });
+                pct_slider(ui, bright, "brillo");
+                ui.label(
+                    RichText::new("El color se mantiene mientras el programa está conectado; sin él, el control vuelve a su arcoíris.")
+                        .small()
+                        .color(theme::WEAK),
+                );
+            } else {
+                current(ui, get(info, 0x02).map_or("—".into(), |raw| format!("brillo {} %", (raw * 100 / 660).min(100))));
+            }
+        });
+        ui.add_space(12.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut custom = d.rumble.is_some();
+            if header(ui, icons::VIBRATE, "Vibración", &mut custom) {
+                d.rumble = custom.then_some([100, 100]);
+            }
+            if let Some([l, r]) = d.rumble.as_mut() {
+                pct_slider(ui, l, "motor izquierdo");
+                pct_slider(ui, r, "motor derecho");
+            } else {
+                current(ui, "100 % en ambos motores".into());
+            }
+        });
+        ui.add_space(12.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut custom = d.eco.is_some() || d.auto_off_min.is_some();
+            if header(ui, icons::POWER, "Energía", &mut custom) {
+                if custom {
+                    d.eco = Some(get(info, 0x0b).unwrap_or(0) != 0);
+                    let on = get(info, 0x0d).unwrap_or(1) != 0;
+                    d.auto_off_min = Some(if on { get(info, 0x0e).map_or(10, |ms| ms / 60_000) } else { 0 });
+                } else {
+                    d.eco = None;
+                    d.auto_off_min = None;
+                }
+            }
+            if let (Some(eco), Some(mins)) = (d.eco.as_mut(), d.auto_off_min.as_mut()) {
+                ui.horizontal(|ui| {
+                    widgets::toggle(ui, eco);
+                    ui.label("Modo Eco (apaga vibración y luces para ahorrar batería)");
+                });
+                ui.add(egui::Slider::new(mins, 0..=60).suffix(" min").text("apagado automático (0 = nunca)"));
+            } else {
+                let eco = get(info, 0x0b).map_or("—".into(), |v| if v != 0 { "Eco activado" } else { "Eco desactivado" }.to_string());
+                let off = match (get(info, 0x0d), get(info, 0x0e)) {
+                    (Some(0), _) => "sin apagado automático".to_string(),
+                    (_, Some(ms)) => format!("se apaga a los {} min", ms / 60_000),
+                    _ => "—".into(),
+                };
+                current(ui, format!("{eco}, {off}"));
+            }
+        });
+
+        // Right column: sticks and triggers.
+        let ui = &mut cols[1];
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut custom = d.stick_curve.is_some() || d.stick_deadzone.is_some();
+            if header(ui, icons::GAME, "Sticks", &mut custom) {
+                if custom {
+                    let c = |p| get(info, p).map_or(FACTORY_CURVE, |v| v.clamp(1, 4) as u8);
+                    d.stick_curve = Some([c(0x80), c(0x81)]);
+                    let v = |p, def: u8| get(info, p).map_or(def, |v| v.min(100) as u8);
+                    d.stick_deadzone = Some([[v(0x7c, 5), v(0xdd, 5)], [v(0x7d, 5), v(0xde, 5)]]);
+                } else {
+                    d.stick_curve = None;
+                    d.stick_deadzone = None;
+                }
+            }
+            if let (Some(curves), Some(dz)) = (d.stick_curve.as_mut(), d.stick_deadzone.as_mut()) {
+                for (i, side) in ["Stick izquierdo", "Stick derecho"].iter().enumerate() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(*side).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in CURVES {
+                            if widgets::chip(ui, name, curves[i] == id, theme::ACCENT) {
+                                curves[i] = id;
+                            }
+                        }
+                    });
+                    pct_slider(ui, &mut dz[i][0], "zona muerta interior");
+                    pct_slider(ui, &mut dz[i][1], "zona muerta exterior");
+                }
+                ui.add_space(4.0);
+                if theme::icon_button(ui, icons::SYNC, "Valores de fábrica").clicked() {
+                    *curves = [FACTORY_CURVE; 2];
+                    *dz = [FACTORY_STICK_DZ; 2];
+                }
+                ui.label(
+                    RichText::new("SCUF recomienda no bajar la zona muerta interior de 2 % para evitar drift.")
+                        .small()
+                        .color(theme::WEAK),
+                );
+            } else {
+                let c = |p| get(info, p).map_or("—".into(), curve_name);
+                let v = |p| get(info, p).map_or("—".into(), |x| format!("{x} %"));
+                current(
+                    ui,
+                    format!(
+                        "izq. {} ({}/{}), der. {} ({}/{})",
+                        c(0x80),
+                        v(0x7c),
+                        v(0xdd),
+                        c(0x81),
+                        v(0x7d),
+                        v(0xde)
+                    ),
+                );
+            }
+        });
+        ui.add_space(12.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut custom = d.trigger_deadzone.is_some();
+            if header(ui, icons::BOLT, "Gatillos", &mut custom) {
+                d.trigger_deadzone = custom.then(|| {
+                    let v = |p, def: u8| get(info, p).map_or(def, |v| v.min(100) as u8);
+                    [[v(0x7a, 2), v(0xdb, 2)], [v(0x7b, 2), v(0xdc, 2)]]
+                });
+            }
+            if let Some(dz) = d.trigger_deadzone.as_mut() {
+                for (i, side) in ["Gatillo izquierdo (LT)", "Gatillo derecho (RT)"].iter().enumerate() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(*side).strong());
+                    pct_slider(ui, &mut dz[i][0], "zona muerta inicial");
+                    pct_slider(ui, &mut dz[i][1], "zona muerta final");
+                }
+                if theme::icon_button(ui, icons::SYNC, "Valores de fábrica").clicked() {
+                    *dz = [FACTORY_TRIGGER_DZ; 2];
+                }
+            } else {
+                let v = |p| get(info, p).map_or("—".into(), |x| format!("{x} %"));
+                current(ui, format!("LT {}/{}, RT {}/{}", v(0x7a), v(0xdb), v(0x7b), v(0xdc)));
+            }
+        });
+    });
+}

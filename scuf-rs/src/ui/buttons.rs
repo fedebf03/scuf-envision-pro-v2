@@ -1,7 +1,7 @@
 //! "Botones" page: the controller drawing to pick a button, and the editor of what it does.
 
 use super::theme::{self, icons};
-use super::{App, MacroRef, macro_edit, pad_art, widgets};
+use super::{App, MacroRef, macro_edit, pad_art, photo, widgets};
 use crate::config::{self, Action, Binding, Output, SavedMacro, Step, Trigger};
 use crate::engine::Status;
 use egui::{RichText, Ui};
@@ -50,56 +50,133 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
     if app.sel_button >= names.len() {
         app.sel_button = 0;
     }
-    let avail = ui.available_width();
-    let art_w = (avail * 0.54).clamp(420.0, 640.0);
-    let editor_w = avail - art_w - 18.0;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(art_w);
-            theme::card().show(ui, |ui| {
-                let w = ui.available_width();
-                if let Some(name) = art(app, ui, status, w)
-                    && let Some(i) = names.iter().position(|n| n == name)
-                {
-                    app.sel_button = i;
-                    app.expanded_step = None;
-                }
+    let mut clicked = None;
+    if let Some(tex) = app.photo.clone() {
+        // Real photo across the full width, editor below.
+        theme::card().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            let w = ui.available_width();
+            clicked = photo_art(app, ui, status, &tex, w);
+        });
+        ui.add_space(14.0);
+        let name = names[app.sel_button].clone();
+        editor(app, ui, &name);
+    } else {
+        let avail = ui.available_width();
+        let art_w = (avail * 0.54).clamp(420.0, 640.0);
+        let editor_w = avail - art_w - 18.0;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(art_w);
+                theme::card().show(ui, |ui| {
+                    let w = ui.available_width();
+                    clicked = art(app, ui, status, w);
+                });
+            });
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.set_width(editor_w);
+                let name = names[app.sel_button].clone();
+                editor(app, ui, &name);
             });
         });
-        ui.add_space(18.0);
-        ui.vertical(|ui| {
-            ui.set_width(editor_w);
-            let name = names[app.sel_button].clone();
-            editor(app, ui, &name);
-        });
-    });
+    }
+    if let Some(name) = clicked
+        && let Some(i) = names.iter().position(|n| n == name)
+    {
+        app.sel_button = i;
+        app.expanded_step = None;
+    }
+}
+
+struct Looks<'a> {
+    app: &'a App,
+    status: &'a Status,
+}
+
+impl Looks<'_> {
+    fn profile(&self) -> &crate::config::Profile {
+        &self.app.config.profiles[self.app.config.active_profile]
+    }
+
+    fn look(&self, name: &str) -> (bool, bool, bool) {
+        let bit = self
+            .app
+            .config
+            .buttons
+            .iter()
+            .find(|b| b.name == name)
+            .map_or(0, |b| b.bit);
+        let selected = self
+            .app
+            .config
+            .buttons
+            .get(self.app.sel_button)
+            .is_some_and(|b| b.name == name);
+        let assigned = self
+            .profile()
+            .bindings
+            .iter()
+            .any(|b| b.button == name && b.layer == self.app.sel_layer);
+        (self.status.extra & bit != 0, selected, assigned)
+    }
+
+    fn summary(&self, name: &str) -> String {
+        self.profile()
+            .bindings
+            .iter()
+            .find(|b| b.button == name && b.layer == self.app.sel_layer)
+            .map(|b| b.action.summary())
+            .unwrap_or_else(|| "Sin asignar".into())
+    }
+}
+
+fn photo_art(app: &App, ui: &mut Ui, status: &Status, tex: &egui::TextureHandle, width: f32) -> Option<&'static str> {
+    let looks = Looks { app, status };
+    let (rect, at) = photo::draw(ui, tex, width);
+    let r = (width * 0.016).max(13.0);
+    let mut clicked = None;
+    for (name, pos) in photo::BACK.iter().chain(photo::GKEYS.iter()) {
+        let (pressed, selected, assigned) = looks.look(name);
+        let look = photo::Look {
+            pressed,
+            selected,
+            assigned,
+        };
+        if photo::hotspot(ui, at(*pos), r, name, look, &looks.summary(name)) {
+            clicked = Some(*name);
+        }
+    }
+    let p = ui.painter();
+    let small = egui::FontId::proportional(11.5);
+    p.text(
+        at([640.0, 1080.0]),
+        egui::Align2::CENTER_CENTER,
+        "FRENTE",
+        small.clone(),
+        theme::WEAK,
+    );
+    p.text(
+        at([2100.0, 1080.0]),
+        egui::Align2::CENTER_CENTER,
+        "ATRÁS",
+        small,
+        theme::WEAK,
+    );
+    let _ = rect;
+    clicked
 }
 
 fn art(app: &App, ui: &mut Ui, status: &Status, width: f32) -> Option<&'static str> {
-    let profile = &app.config.profiles[app.config.active_profile];
-    let layer = app.sel_layer;
-    let selected = app
-        .config
-        .buttons
-        .get(app.sel_button)
-        .map(|b| b.name.as_str())
-        .unwrap_or("");
+    let looks = Looks { app, status };
     let look = |name: &str| {
-        let bit = app.config.buttons.iter().find(|b| b.name == name).map_or(0, |b| b.bit);
+        let (pressed, selected, assigned) = looks.look(name);
         pad_art::Look {
-            pressed: status.extra & bit != 0,
-            selected: selected == name,
-            assigned: profile.bindings.iter().any(|b| b.button == name && b.layer == layer),
+            pressed,
+            selected,
+            assigned,
         }
     };
-    let summary = |name: &str| {
-        profile
-            .bindings
-            .iter()
-            .find(|b| b.button == name && b.layer == layer)
-            .map(|b| b.action.summary())
-            .unwrap_or_else(|| "Sin asignar".into())
-    };
+    let summary = |name: &str| looks.summary(name);
     let a = pad_art::back_view(ui, width, look, summary);
     ui.add_space(6.0);
     let g = pad_art::g_strip(ui, width, look);

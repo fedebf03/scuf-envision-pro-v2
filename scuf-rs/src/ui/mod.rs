@@ -3,11 +3,13 @@
 
 mod buttons;
 mod chrome;
+mod device;
 mod home;
 mod library;
 mod macro_edit;
 mod monitor;
 mod pad_art;
+mod photo;
 mod profiles;
 mod settings;
 pub mod theme;
@@ -29,6 +31,7 @@ enum Page {
     Home,
     Buttons,
     Macros,
+    Device,
     Monitor,
     Profiles,
     Settings,
@@ -55,6 +58,8 @@ pub struct App {
     engine: Engine,
     tray: Option<Tray>,
     logo: egui::TextureHandle,
+    /// Controller photo from the local iCUE install, if available.
+    photo: Option<egui::TextureHandle>,
     page: Page,
     page_changed: Instant,
     sel_button: usize,
@@ -94,10 +99,12 @@ impl App {
             engine,
             tray,
             logo,
+            photo: photo::load(&cc.egui_ctx),
             page: std::env::args()
                 .find_map(|a| match a.strip_prefix("--page=")? {
                     "buttons" => Some(Page::Buttons),
                     "macros" => Some(Page::Macros),
+                    "device" => Some(Page::Device),
                     "monitor" => Some(Page::Monitor),
                     "profiles" => Some(Page::Profiles),
                     "settings" => Some(Page::Settings),
@@ -276,6 +283,7 @@ impl App {
             (Page::Home, icons::HOME, "Inicio"),
             (Page::Buttons, icons::GAME, "Botones"),
             (Page::Macros, icons::PLAY, "Macros"),
+            (Page::Device, icons::SETTINGS_PAD, "Control"),
             (Page::Monitor, icons::MONITOR, "Monitor"),
             (Page::Profiles, icons::PROFILE, "Perfiles"),
             (Page::Settings, icons::SETTINGS, "Ajustes"),
@@ -419,6 +427,7 @@ impl eframe::App for App {
                         Page::Home => home::show(self, ui, &status),
                         Page::Buttons => buttons::show(self, ui, &status),
                         Page::Macros => library::show(self, ui),
+                        Page::Device => device::show(self, ui, &status),
                         Page::Monitor => monitor::show(self, ui, &status),
                         Page::Profiles => profiles::show(self, ui, &status),
                         Page::Settings => settings::show(self, ui),

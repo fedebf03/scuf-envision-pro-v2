@@ -110,9 +110,45 @@ fn write(h: &Handle, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// One overlapped read with a timeout. `Ok(None)` on timeout.
+fn read_timeout(h: HANDLE, event: HANDLE, buf: &mut [u8], ms: u32) -> io::Result<Option<u32>> {
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event;
+    let mut n = 0u32;
+    if unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ov) } == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        if unsafe { WaitForSingleObject(event, ms) } != WAIT_OBJECT_0 {
+            unsafe {
+                CancelIoEx(h, &ov);
+                GetOverlappedResult(h, &ov, &mut n, 1);
+            }
+            return Ok(None);
+        }
+        if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(Some(n))
+}
+
+fn new_event() -> io::Result<Handle> {
+    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if event.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Handle(event))
+    }
+}
+
 /// Write side: Bragi commands and injection. Owned by the engine thread.
 pub struct Pad {
     cmd: Handle,
+    /// col03 again, overlapped, to read command replies (`01 00 <opcode> <status> <value LE>`).
+    replies: Handle,
+    reply_event: Handle,
     ctl: Handle,
     analog_flags: [u16; 6],
 }
@@ -120,16 +156,54 @@ pub struct Pad {
 impl Pad {
     pub fn open() -> io::Result<(Pad, Reader)> {
         let missing = || io::Error::new(io::ErrorKind::NotFound, "control no encontrado");
-        let cmd = open(&find("col03").ok_or_else(missing)?, GENERIC_READ | GENERIC_WRITE, 0)?;
+        let col03 = find("col03").ok_or_else(missing)?;
+        let cmd = open(&col03, GENERIC_READ | GENERIC_WRITE, 0)?;
+        let replies = open(&col03, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
         let input = open(&find("col04").ok_or_else(missing)?, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
         let ctl = open(r"\\.\ScufOneCtl0", GENERIC_READ | GENERIC_WRITE, 0)?;
         let pad = Pad {
             cmd,
+            replies,
+            reply_event: new_event()?,
             ctl,
             analog_flags: [0; 6],
         };
         pad.command(SOFTWARE_MODE)?;
+        // Same session setup as iCUE: rumble scales (without them the motors stay silent) and trigger backend.
+        pad.set_prop(0x84, 100, 1)?;
+        pad.set_prop(0x85, 100, 1)?;
+        pad.set_prop(0xc0, 1, 1)?;
         Ok((pad, Reader { input }))
+    }
+
+    /// `02 08 01 <prop> 00 <value LE, width bytes>`
+    pub fn set_prop(&self, prop: u8, value: u32, width: usize) -> io::Result<()> {
+        let mut b = vec![0x02, 0x08, 0x01, prop, 0x00];
+        b.extend_from_slice(&value.to_le_bytes()[..width.min(4)]);
+        self.command(&b)
+    }
+
+    /// Reads a property; `None` if unsupported or no reply within 300 ms.
+    pub fn get_prop(&self, prop: u8) -> Option<u32> {
+        self.command(&[0x02, 0x08, 0x02, prop]).ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let mut buf = [0u8; 65];
+        while std::time::Instant::now() < deadline {
+            let n = read_timeout(self.replies.0, self.reply_event.0, &mut buf, 100).ok()??;
+            if n >= 8 && buf[0] == 0x01 && buf[2] == 0x02 {
+                return (buf[3] == 0).then(|| u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]));
+            }
+        }
+        None
+    }
+
+    /// Uniform color of the light bar (the bar has 9 LEDs; the firmware only takes one color).
+    pub fn set_color(&self, rgb: [u8; 3]) -> io::Result<()> {
+        let mut b = vec![0x02, 0x08, 0x06, 0x00, 0x1b, 0x00, 0x00, 0x00];
+        for c in rgb {
+            b.extend(std::iter::repeat_n(c, 9));
+        }
+        self.command(&b)
     }
 
     fn command(&self, bytes: &[u8]) -> io::Result<()> {
@@ -206,42 +280,16 @@ impl Reader {
     /// Blocks reading reports and calls `on_bits` with `byte5 | byte6 << 8` on each one.
     /// Returns when `stop` is set or the device is lost.
     pub fn run(self, stop: Arc<AtomicBool>, mut on_bits: impl FnMut(u16)) -> io::Result<()> {
-        let h = self.input.0;
-        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let event = Handle(event);
+        let event = new_event()?;
         let mut buf = [0u8; 65];
         loop {
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = event.0;
-            let mut n = 0u32;
-            let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ov) };
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_IO_PENDING {
-                    break Err(io::Error::from_raw_os_error(err as i32));
-                }
-                loop {
-                    if unsafe { WaitForSingleObject(event.0, 100) } == WAIT_OBJECT_0 {
-                        break;
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        unsafe {
-                            CancelIoEx(h, &ov);
-                            GetOverlappedResult(h, &ov, &mut n, 1);
-                        }
-                        return Ok(());
-                    }
-                }
-                if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
-                    break Err(io::Error::last_os_error());
-                }
-            }
             if stop.load(Ordering::Relaxed) {
-                break Ok(());
+                return Ok(());
             }
+            // The HID driver buffers reports, so cancelling a timed-out read loses nothing.
+            let Some(n) = read_timeout(self.input.0, event.0, &mut buf, 100)? else {
+                continue;
+            };
             if n > 6 && buf[0] == 0x03 && buf[2] == 0x02 {
                 on_bits(buf[5] as u16 | (buf[6] as u16) << 8);
             }
