@@ -4,7 +4,7 @@ import queue
 import threading
 import time
 
-from scuf_macros import NAMES, Pad, check_icue
+from scuf_macros import FROZEN, NAMES, Pad, check_icue
 
 
 def main():
@@ -63,4 +63,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    finally:
+        if FROZEN:
+            input('\nEnter para cerrar')

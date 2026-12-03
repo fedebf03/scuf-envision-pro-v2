@@ -1,5 +1,7 @@
 __pycache__/
+*.exe
 re/*.jsonl
 re/*.out
 re/*.err
 re/*.log
+scuf-rs/target/

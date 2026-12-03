@@ -1,0 +1,483 @@
+//! Persistent configuration: profiles, bindings, protected games. Stored as JSON in %APPDATA%\ScufMacros.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// XUSB button bits (bytes 2-3 of the injected report).
+pub const PAD_BUTTONS: &[(&str, u16)] = &[
+    ("A", 0x1000),
+    ("B", 0x2000),
+    ("X", 0x4000),
+    ("Y", 0x8000),
+    ("LB", 0x0100),
+    ("RB", 0x0200),
+    ("L3", 0x0040),
+    ("R3", 0x0080),
+    ("Arriba", 0x0001),
+    ("Abajo", 0x0002),
+    ("Izq", 0x0004),
+    ("Der", 0x0008),
+    ("Start", 0x0010),
+    ("Back", 0x0020),
+    ("Guide", 0x0400),
+];
+
+pub fn button_names(mask: u16) -> String {
+    let names: Vec<&str> = PAD_BUTTONS
+        .iter()
+        .filter(|(_, b)| mask & b != 0)
+        .map(|(n, _)| *n)
+        .collect();
+    names.join("+")
+}
+
+/// What the pad should report on top of the physical input. `None` axes keep the physical value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Output {
+    #[serde(default)]
+    pub buttons: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lx: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ly: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ry: Option<i16>,
+}
+
+impl Output {
+    pub fn buttons(buttons: u16) -> Self {
+        Self {
+            buttons,
+            ..Default::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Layers `other` on top: buttons are OR'ed, analog axes from `other` win.
+    pub fn merge(&mut self, other: &Output) {
+        self.buttons |= other.buttons;
+        self.lt = other.lt.or(self.lt);
+        self.rt = other.rt.or(self.rt);
+        self.lx = other.lx.or(self.lx);
+        self.ly = other.ly.or(self.ly);
+        self.rx = other.rx.or(self.rx);
+        self.ry = other.ry.or(self.ry);
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.buttons != 0 {
+            parts.push(button_names(self.buttons));
+        }
+        if let Some(v) = self.lt {
+            parts.push(format!("LT {}%", v as u32 * 100 / 255));
+        }
+        if let Some(v) = self.rt {
+            parts.push(format!("RT {}%", v as u32 * 100 / 255));
+        }
+        if self.lx.is_some() || self.ly.is_some() {
+            parts.push("Stick izq".into());
+        }
+        if self.rx.is_some() || self.ry.is_some() {
+            parts.push("Stick der".into());
+        }
+        if parts.is_empty() {
+            "Nada (espera)".into()
+        } else {
+            parts.join(" + ")
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub out: Output,
+    pub ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trigger {
+    Press,
+    Release,
+    Tap,
+    LongPress { ms: u32 },
+    DoubleTap { ms: u32 },
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 5] = [
+        Trigger::Press,
+        Trigger::Tap,
+        Trigger::LongPress { ms: 350 },
+        Trigger::DoubleTap { ms: 300 },
+        Trigger::Release,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Trigger::Press => "Al presionar",
+            Trigger::Release => "Al soltar",
+            Trigger::Tap => "Toque corto",
+            Trigger::LongPress { .. } => "Pulsación larga",
+            Trigger::DoubleTap { .. } => "Doble toque",
+        }
+    }
+
+    /// Actions started by these triggers stay alive while the button is held.
+    pub fn is_held(&self) -> bool {
+        matches!(
+            self,
+            Trigger::Press | Trigger::LongPress { .. } | Trigger::DoubleTap { .. }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Repeat {
+    Once,
+    Times(u32),
+    WhileHeld,
+    UntilPressedAgain,
+}
+
+impl Repeat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Repeat::Once => "Una vez",
+            Repeat::Times(_) => "N veces",
+            Repeat::WhileHeld => "Mientras lo mantengo",
+            Repeat::UntilPressedAgain => "Hasta volver a apretar",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Action {
+    /// The paddle acts as these buttons/axes while held.
+    Remap { out: Output },
+    Macro {
+        steps: Vec<Step>,
+        repeat: Repeat,
+        cancel_on_release: bool,
+    },
+    /// Rapid fire while held.
+    Turbo { out: Output, hz: f32 },
+    /// First trigger latches the output on, the next one releases it.
+    Toggle { out: Output },
+    /// Switches the other buttons to another layer (while held, or latched).
+    Shift { layer: u8, latch: bool },
+}
+
+impl Action {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Action::Remap { .. } => "Remapeo",
+            Action::Macro { .. } => "Macro",
+            Action::Turbo { .. } => "Turbo",
+            Action::Toggle { .. } => "Mantener (toggle)",
+            Action::Shift { .. } => "Capa (shift)",
+        }
+    }
+
+    pub fn defaults() -> [Action; 5] {
+        [
+            Action::Remap {
+                out: Output::buttons(0x1000),
+            },
+            Action::Macro {
+                steps: vec![
+                    Step {
+                        out: Output::buttons(0x1000),
+                        ms: 40,
+                    },
+                    Step {
+                        out: Output::default(),
+                        ms: 20,
+                    },
+                ],
+                repeat: Repeat::Once,
+                cancel_on_release: false,
+            },
+            Action::Turbo {
+                out: Output::buttons(0x1000),
+                hz: 12.0,
+            },
+            Action::Toggle {
+                out: Output::buttons(0x1000),
+            },
+            Action::Shift { layer: 1, latch: false },
+        ]
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Action::Remap { out } => format!("→ {}", out.describe()),
+            Action::Macro { steps, .. } => {
+                let pressed: Vec<String> = steps
+                    .iter()
+                    .filter(|s| !s.out.is_empty())
+                    .map(|s| s.out.describe())
+                    .collect();
+                format!(
+                    "Macro: {}",
+                    if pressed.is_empty() {
+                        "vacía".into()
+                    } else {
+                        pressed.join(" › ")
+                    }
+                )
+            }
+            Action::Turbo { out, hz } => format!("Turbo {} a {hz:.0} Hz", out.describe()),
+            Action::Toggle { out } => format!("Toggle {}", out.describe()),
+            Action::Shift { layer, latch } => format!("Capa {layer}{}", if *latch { " (fija)" } else { "" }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Binding {
+    pub button: String,
+    #[serde(default)]
+    pub layer: u8,
+    pub trigger: Trigger,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    /// Executable names that activate this profile automatically when focused.
+    #[serde(default)]
+    pub games: Vec<String>,
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ButtonDef {
+    pub name: String,
+    /// Bit in col04 byte 5 (low) | byte 6 (high).
+    pub bit: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub buttons: Vec<ButtonDef>,
+    pub profiles: Vec<Profile>,
+    pub active_profile: usize,
+    #[serde(default = "yes")]
+    pub auto_switch: bool,
+    /// While any of these processes runs, the app releases the controller completely.
+    pub protected_games: Vec<String>,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default = "yes")]
+    pub close_to_tray: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let bits = [
+            ("P1", 0x0004),
+            ("P2", 0x0008),
+            ("P3", 0x0010),
+            ("P4", 0x0020),
+            ("S1", 0x0040),
+            ("S2", 0x0080),
+            ("G1", 0x0400),
+            ("G2", 0x0800),
+            ("G3", 0x1000),
+            ("G4", 0x2000),
+            ("G5", 0x4000),
+        ];
+        let macro_xab = Action::Macro {
+            steps: vec![
+                Step {
+                    out: Output::buttons(0x4000),
+                    ms: 40,
+                },
+                Step {
+                    out: Output::default(),
+                    ms: 20,
+                },
+                Step {
+                    out: Output::buttons(0x1000),
+                    ms: 40,
+                },
+                Step {
+                    out: Output::default(),
+                    ms: 20,
+                },
+                Step {
+                    out: Output::buttons(0x2000),
+                    ms: 40,
+                },
+                Step {
+                    out: Output::default(),
+                    ms: 20,
+                },
+            ],
+            repeat: Repeat::Once,
+            cancel_on_release: false,
+        };
+        Config {
+            buttons: bits
+                .iter()
+                .map(|(n, b)| ButtonDef {
+                    name: n.to_string(),
+                    bit: *b,
+                })
+                .collect(),
+            profiles: vec![Profile {
+                name: "Predeterminado".into(),
+                games: vec![],
+                bindings: vec![Binding {
+                    button: "P1".into(),
+                    layer: 0,
+                    trigger: Trigger::Press,
+                    action: macro_xab,
+                }],
+            }],
+            active_profile: 0,
+            auto_switch: true,
+            protected_games: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
+            start_with_windows: false,
+            start_minimized: false,
+            close_to_tray: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Games/anticheat services with kernel anticheat or rules against macros. `*` is a wildcard.
+pub const DEFAULT_PROTECTED: &[&str] = &[
+    "FC2*.exe",
+    "EAAntiCheat.GameService.exe",
+    "bf6.exe",
+    "BF2042.exe",
+    "r5apex*.exe",
+    "cod.exe",
+    "VALORANT-Win64-Shipping.exe",
+    "FortniteClient-Win64-Shipping.exe",
+    "BEService.exe",
+    "EasyAntiCheat*.exe",
+];
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ScufMacros")
+}
+
+fn path() -> PathBuf {
+    dir().join("config.json")
+}
+
+pub fn load() -> Config {
+    match std::fs::read_to_string(path()) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+            let backup = dir().join("config.invalid.json");
+            let _ = std::fs::write(&backup, &text);
+            eprintln!("config inválida ({e}), guardada en {}", backup.display());
+            Config::default()
+        }),
+        Err(_) => Config::default(),
+    }
+}
+
+pub fn save(config: &Config) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir())?;
+    let tmp = dir().join("config.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(config).expect("config serializes"))?;
+    std::fs::rename(tmp, path())
+}
+
+/// Case-insensitive match with `*` wildcards.
+pub fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let p = pattern.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase();
+    let parts: Vec<&str> = p.split('*').collect();
+    if parts.len() == 1 {
+        return p == n;
+    }
+    let mut rest = n.as_str();
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            match rest.strip_prefix(part) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            match rest.find(part) {
+                Some(pos) => rest = &rest[pos + part.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard() {
+        assert!(matches_pattern("FC2*.exe", "fc27.exe"));
+        assert!(matches_pattern("EasyAntiCheat*.exe", "EasyAntiCheat_EOS.exe"));
+        assert!(!matches_pattern("FC2*.exe", "fcleaner.exe"));
+        assert!(matches_pattern("cod.exe", "COD.EXE"));
+        assert!(!matches_pattern("cod.exe", "xcod.exe"));
+    }
+
+    #[test]
+    fn merge_or_buttons_last_analog_wins() {
+        let mut a = Output {
+            buttons: 0x1000,
+            lt: Some(10),
+            ..Default::default()
+        };
+        a.merge(&Output {
+            buttons: 0x2000,
+            lt: Some(200),
+            rx: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            a,
+            Output {
+                buttons: 0x3000,
+                lt: Some(200),
+                rx: Some(5),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let c = Config::default();
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c, back);
+    }
+}

@@ -23,7 +23,8 @@ cfg = ctypes.WinDLL('cfgmgr32')
 cfg.CM_Get_Device_Interface_List_SizeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_ulong]
 cfg.CM_Get_Device_Interface_ListW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, 'frozen', False)  # running as PyInstaller .exe
+HERE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, 'macros.json')
 NAMES = os.path.join(HERE, 'botones.json')  # written by identificar_botones.py
 DEVICE = 'vid_2e95&pid_434d&mi_04'
@@ -174,4 +175,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    finally:
+        if FROZEN:
+            input('\nEnter para cerrar')
