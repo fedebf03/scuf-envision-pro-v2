@@ -88,7 +88,11 @@ pub fn record(target: Arc<Mutex<Recording>>, stop: Arc<AtomicBool>, notify: impl
                 None if !out.is_empty() => current = Some((out, now)),
                 Some((prev, since)) if *prev != out => {
                     let ms = now.duration_since(*since).as_millis().max(1) as u32;
-                    target.lock().unwrap().steps.push(Step { out: *prev, ms });
+                    target.lock().unwrap().steps.push(Step {
+                        out: *prev,
+                        ms,
+                        ..Default::default()
+                    });
                     current = Some((out, now));
                     notify();
                 }
@@ -113,6 +117,7 @@ pub fn record(target: Arc<Mutex<Recording>>, stop: Arc<AtomicBool>, notify: impl
             rec.steps.push(Step {
                 out,
                 ms: since.elapsed().as_millis().max(1) as u32,
+                ..Default::default()
             });
         }
         // Trailing idle is not part of the macro.

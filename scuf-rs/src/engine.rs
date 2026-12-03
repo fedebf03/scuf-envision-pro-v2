@@ -17,6 +17,8 @@ pub enum Cmd {
         names: Vec<String>,
         foreground: Option<String>,
     },
+    /// Play these steps once on the controller ("Probar en el control").
+    Test(Vec<config::Step>),
     Shutdown,
 }
 
@@ -352,6 +354,11 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     icue = names.iter().any(|n| n.eq_ignore_ascii_case("iCUE.exe"));
                     foreground = fg;
                     processes = names;
+                }
+                Ok(Cmd::Test(steps)) => {
+                    if conn.is_some() {
+                        machine.play(steps, Instant::now());
+                    }
                 }
                 Ok(Cmd::Shutdown) | Err(_) => break,
             },

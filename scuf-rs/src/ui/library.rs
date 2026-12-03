@@ -70,6 +70,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         if theme::icon_button(ui, icons::FOLDER, "Importar").clicked() {
             import(app);
         }
+        if theme::icon_button(ui, icons::STAR, "Agregar ejemplos").clicked() {
+            let mut added = 0;
+            for m in examples() {
+                if !app.config.library.iter().any(|x| x.name == m.name) {
+                    app.config.library.push(m);
+                    added += 1;
+                }
+            }
+            app.toast(icons::STAR, theme::ACCENT, format!("{added} ejemplos agregados"));
+        }
         if ui
             .add_enabled(
                 !app.config.library.is_empty(),
@@ -244,6 +254,102 @@ fn editor(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Ready-made macros to start from.
+fn examples() -> Vec<SavedMacro> {
+    use crate::config::{Output, Repeat};
+    let step = |out: Output, ms: u32| Step {
+        out,
+        ms,
+        ..Default::default()
+    };
+    let wait = |ms: u32| step(Output::default(), ms);
+    let b = Output::buttons;
+    let stick = |x: f32, y: f32| Output {
+        lx: Some((x * 32767.0) as i16),
+        ly: Some((y * 32767.0) as i16),
+        ..Default::default()
+    };
+    let ramp = |out: Output, ms: u32| Step {
+        out,
+        ms,
+        ramp: true,
+        ..Default::default()
+    };
+    let circle: Vec<Step> = (0..=8)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 8.0;
+            ramp(stick(a.cos(), a.sin()), 35)
+        })
+        .chain(std::iter::once(ramp(
+            Output {
+                lx: Some(0),
+                ly: Some(0),
+                ..Default::default()
+            },
+            30,
+        )))
+        .collect();
+    let macro_ = |name: &str, steps: Vec<Step>, repeat: Repeat| SavedMacro {
+        name: name.into(),
+        steps,
+        repeat,
+        cancel_on_release: false,
+    };
+    vec![
+        macro_(
+            "Turbo A (mientras mantengo)",
+            vec![step(b(0x1000), 30), wait(30)],
+            Repeat::WhileHeld,
+        ),
+        macro_(
+            "Doble toque A",
+            vec![step(b(0x1000), 40), wait(50), step(b(0x1000), 40)],
+            Repeat::Once,
+        ),
+        macro_("Giro 360° stick izquierdo", circle, Repeat::Once),
+        macro_(
+            "Flick stick derecho arriba",
+            vec![
+                step(
+                    Output {
+                        ry: Some(32767),
+                        rx: Some(0),
+                        ..Default::default()
+                    },
+                    80,
+                ),
+                ramp(
+                    Output {
+                        ry: Some(0),
+                        rx: Some(0),
+                        ..Default::default()
+                    },
+                    60,
+                ),
+            ],
+            Repeat::Once,
+        ),
+        macro_(
+            "Combo LB+A, luego B",
+            vec![step(b(0x0100 | 0x1000), 50), wait(40), step(b(0x2000), 50)],
+            Repeat::Once,
+        ),
+        macro_(
+            "Mantener RT mientras aprieto",
+            vec![Step {
+                out: Output {
+                    rt: Some(255),
+                    ..Default::default()
+                },
+                ms: 20,
+                until_release: true,
+                ..Default::default()
+            }],
+            Repeat::Once,
+        ),
+    ]
 }
 
 fn import(app: &mut App) {

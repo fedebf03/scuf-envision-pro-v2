@@ -108,6 +108,21 @@ pub fn show(
             ),
             egui::StrokeKind::Inside,
         );
+        if s.ramp {
+            painter.line_segment(
+                [r.left_bottom() + vec2(4.0, -4.0), r.right_top() + vec2(-4.0, 4.0)],
+                Stroke::new(1.5, theme::TEXT.gamma_multiply(0.35)),
+            );
+        }
+        if s.until_release {
+            painter.text(
+                r.right_top() + vec2(-5.0, 3.0),
+                Align2::RIGHT_TOP,
+                "∞",
+                FontId::proportional(13.0),
+                theme::TEXT,
+            );
+        }
         if r.width() > 30.0 {
             let text_color = if s.out.is_empty() { theme::WEAK } else { theme::BG };
             painter.text(

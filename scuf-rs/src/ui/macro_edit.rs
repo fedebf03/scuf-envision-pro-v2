@@ -33,6 +33,8 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
     let live_steps = recording_here.then(|| app.recording.lock().unwrap().steps.clone());
     let preview = app.preview.filter(|(r, _)| *r == target).map(|(_, t)| t);
     let id = ui.scope_id().with(("macro", format!("{target:?}")));
+    let buttons: Vec<(String, u16)> = app.config.buttons.iter().map(|b| (b.name.clone(), b.bit)).collect();
+    let connected = app.engine.status().link == crate::engine::Link::Connected;
     let Some((steps, repeat, cancel_on_release)) = parts(&mut app.config, target) else {
         return;
     };
@@ -47,6 +49,7 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
                     Repeat::Times(3),
                     Repeat::WhileHeld,
                     Repeat::UntilPressedAgain,
+                    Repeat::WhileButton(buttons.iter().find(|(n, _)| n == "S1").map_or(0x40, |(_, b)| *b)),
                 ] {
                     if ui
                         .selectable_label(std::mem::discriminant(repeat) == std::mem::discriminant(&r), r.label())
@@ -60,6 +63,16 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
             ui.add(egui::DragValue::new(n).range(1..=100).suffix(" veces"));
         }
     });
+    if let Repeat::WhileButton(bit) = repeat {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Mientras esté apretado:").color(theme::WEAK));
+            for (name, b) in &buttons {
+                if widgets::chip(ui, name, *bit == *b, theme::ACCENT) {
+                    *bit = *b;
+                }
+            }
+        });
+    }
     ui.checkbox(cancel_on_release, "Cortar la macro al soltar el botón");
     ui.add_space(6.0);
 
@@ -118,6 +131,15 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
                     });
                 });
                 widgets::output_editor(ui, &mut steps[si].out);
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut steps[si].ramp,
+                    "Transición suave: sticks y gatillos se mueven gradualmente desde el paso anterior",
+                );
+                ui.checkbox(
+                    &mut steps[si].until_release,
+                    "Mantener este paso mientras el botón siga apretado",
+                );
                 if duplicate {
                     let copy = steps[si].clone();
                     steps.insert(si + 1, copy);
@@ -137,6 +159,7 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
             steps.push(Step {
                 out: Output::buttons(0x1000),
                 ms: 40,
+                ..Default::default()
             });
             selected = Some(steps.len() - 1);
         }
@@ -144,6 +167,7 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
             steps.push(Step {
                 out: Output::default(),
                 ms: 50,
+                ..Default::default()
             });
         }
         if ui
@@ -154,6 +178,17 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
             .on_hover_text("Muestra la secuencia en la línea de tiempo (no la envía al control)")
             .clicked()
         {
+            app.preview = Some((target, Instant::now()));
+        }
+        if ui
+            .add_enabled(
+                connected && !steps.is_empty() && !recording_here,
+                egui::Button::new((theme::icon(icons::GAME, 14.0), RichText::new("Probar en el control"))),
+            )
+            .on_hover_text("La ejecuta una vez de verdad (mirala en el Monitor). Requiere el control conectado.")
+            .clicked()
+        {
+            app.engine.send(crate::engine::Cmd::Test(steps.clone()));
             app.preview = Some((target, Instant::now()));
         }
         if recording_here {

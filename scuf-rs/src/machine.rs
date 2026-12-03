@@ -1,7 +1,7 @@
 //! Pure input→output logic: turns extra-button presses into the injected pad state over time.
 //! No I/O here so it can be unit tested with synthetic timestamps.
 
-use crate::config::{Action, Binding, Output, Profile, Repeat, Trigger};
+use crate::config::{Action, Binding, Output, Profile, Repeat, Step, Trigger};
 use std::time::{Duration, Instant};
 
 /// Remap/Turbo started by a release-type trigger last this long.
@@ -25,6 +25,9 @@ struct Active {
     /// For WhileHeld macros released without cancel: stop after this cycle.
     stop_after: Option<u64>,
     released: bool,
+    /// Time spent frozen on `until_release` steps (shifts the macro clock).
+    paused: Duration,
+    last_tick: Instant,
 }
 
 pub struct Machine {
@@ -32,6 +35,8 @@ pub struct Machine {
     bits: Vec<(String, u16)>,
     states: [ButtonState; 16],
     active: Vec<Active>,
+    /// One-shot macros started from the UI ("Probar en el control").
+    tests: Vec<(Vec<Step>, Active)>,
     bits_now: u16,
 }
 
@@ -46,6 +51,7 @@ impl Machine {
             bits: buttons.to_vec(),
             states: Default::default(),
             active: Vec::new(),
+            tests: Vec::new(),
             bits_now: 0,
         }
     }
@@ -124,6 +130,8 @@ impl Machine {
             held,
             stop_after: None,
             released: false,
+            paused: Duration::ZERO,
+            last_tick: now,
         });
     }
 
@@ -133,6 +141,21 @@ impl Machine {
                 self.fire(i, bit, now);
             }
         }
+    }
+
+    /// Plays `steps` once, independent of any button.
+    pub fn play(&mut self, steps: Vec<Step>, now: Instant) {
+        let a = Active {
+            binding: usize::MAX,
+            src: 0,
+            start: now,
+            held: false,
+            stop_after: None,
+            released: false,
+            paused: Duration::ZERO,
+            last_tick: now,
+        };
+        self.tests.push((steps, a));
     }
 
     /// Feeds a new extra-button bitmask.
@@ -245,7 +268,7 @@ impl Machine {
             .states
             .iter()
             .any(|s| s.pending_tap.is_some() || (s.down && !s.long_fired));
-        timed || pending
+        timed || pending || !self.tests.is_empty()
     }
 
     /// Computes the pad output at `now`, retiring finished actions.
@@ -273,7 +296,7 @@ impl Machine {
                     steps,
                     repeat,
                     cancel_on_release,
-                } => macro_output(steps, *repeat, *cancel_on_release, &mut a, elapsed),
+                } => macro_output(steps, *repeat, *cancel_on_release, &mut a, now, self.bits_now),
             };
             if let Some(o) = produced {
                 out.merge(&o);
@@ -281,25 +304,78 @@ impl Machine {
             }
         }
         self.active = keep;
+        let bits_now = self.bits_now;
+        self.tests.retain_mut(
+            |(steps, a)| match macro_output(steps, Repeat::Once, false, a, now, bits_now) {
+                Some(o) => {
+                    out.merge(&o);
+                    true
+                }
+                None => false,
+            },
+        );
         out
     }
 }
 
+/// Linear blend of analog axes from `from` to `to` (buttons come from `to`).
+fn lerp(from: &Output, to: &Output, f: f32) -> Output {
+    let ax = |a: Option<i16>, b: Option<i16>| {
+        b.map(|b| (a.unwrap_or(0) as f32 + (b as f32 - a.unwrap_or(0) as f32) * f) as i16)
+    };
+    let tr = |a: Option<u8>, b: Option<u8>| {
+        b.map(|b| (a.unwrap_or(0) as f32 + (b as f32 - a.unwrap_or(0) as f32) * f) as u8)
+    };
+    Output {
+        buttons: to.buttons,
+        lt: tr(from.lt, to.lt),
+        rt: tr(from.rt, to.rt),
+        lx: ax(from.lx, to.lx),
+        ly: ax(from.ly, to.ly),
+        rx: ax(from.rx, to.rx),
+        ry: ax(from.ry, to.ry),
+    }
+}
+
 fn macro_output(
-    steps: &[crate::config::Step],
+    steps: &[Step],
     repeat: Repeat,
     cancel_on_release: bool,
     a: &mut Active,
-    elapsed: Duration,
+    now: Instant,
+    bits_now: u16,
 ) -> Option<Output> {
-    let total: u64 = steps.iter().map(|s| s.ms as u64).sum();
-    if total == 0 {
+    if steps.is_empty() || (cancel_on_release && a.released) {
         return None;
     }
-    if cancel_on_release && a.released {
-        return None;
+    let total: u64 = steps.iter().map(|s| s.ms.max(1) as u64).sum();
+    let dt = now.saturating_duration_since(a.last_tick);
+    a.last_tick = now;
+    let mut ms = now
+        .saturating_duration_since(a.start)
+        .saturating_sub(a.paused)
+        .as_millis() as u64;
+    let src_down = a.src != 0 && bits_now & a.src != 0;
+    // Index and absolute end (ms) of the step playing at `pos`.
+    let locate = |pos: u64| {
+        let mut end = pos / total * total;
+        for (i, s) in steps.iter().enumerate() {
+            end += s.ms.max(1) as u64;
+            if pos < end {
+                return (i, end);
+            }
+        }
+        (steps.len() - 1, end)
+    };
+    if src_down && ms > 0 {
+        // If the step we were on last tick is "until release", don't move past its end.
+        let (prev_i, prev_end) = locate(ms.saturating_sub((dt.as_millis() as u64).max(1)));
+        if steps[prev_i].until_release && ms >= prev_end {
+            let back = ms - (prev_end - 1);
+            a.paused += Duration::from_millis(back);
+            ms = prev_end - 1;
+        }
     }
-    let ms = elapsed.as_millis() as u64;
     let cycle = ms / total;
     let limit = match repeat {
         Repeat::Once => Some(1),
@@ -310,17 +386,32 @@ fn macro_output(
             }
             a.stop_after
         }
+        Repeat::WhileButton(bit) => {
+            if bits_now & bit == 0 && a.stop_after.is_none() {
+                a.stop_after = Some(cycle + 1);
+            }
+            a.stop_after
+        }
         Repeat::UntilPressedAgain => None,
     };
     if limit.is_some_and(|l| cycle >= l) {
         return None;
     }
     let mut t = ms % total;
-    for s in steps {
-        if t < s.ms as u64 {
+    for (i, s) in steps.iter().enumerate() {
+        let len = s.ms.max(1) as u64;
+        if t < len {
+            if s.ramp {
+                let prev = match i {
+                    0 if cycle == 0 => Output::default(),
+                    0 => steps[steps.len() - 1].out,
+                    _ => steps[i - 1].out,
+                };
+                return Some(lerp(&prev, &s.out, t as f32 / len as f32));
+            }
             return Some(s.out);
         }
-        t -= s.ms as u64;
+        t -= len;
     }
     Some(Output::default())
 }
@@ -356,6 +447,91 @@ mod tests {
         t0 + Duration::from_millis(n)
     }
 
+    fn steps(list: &[(Output, u32, bool, bool)]) -> Vec<Step> {
+        list.iter()
+            .map(|(out, ms, ramp, until_release)| Step {
+                out: *out,
+                ms: *ms,
+                ramp: *ramp,
+                until_release: *until_release,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ramp_moves_stick_gradually() {
+        let target = Output {
+            lx: Some(30000),
+            ..Default::default()
+        };
+        let mut m = machine(vec![bind(
+            Trigger::Press,
+            Action::Macro {
+                steps: steps(&[(target, 100, true, false)]),
+                repeat: Repeat::Once,
+                cancel_on_release: false,
+            },
+        )]);
+        let t0 = Instant::now();
+        m.input(P1, t0);
+        let mid = m.tick(ms(t0, 50)).lx.unwrap();
+        assert!((14000..16000).contains(&mid), "{mid}");
+    }
+
+    #[test]
+    fn until_release_holds_step() {
+        let mut m = machine(vec![bind(
+            Trigger::Press,
+            Action::Macro {
+                steps: steps(&[
+                    (Output::buttons(A), 40, false, true),
+                    (Output::buttons(B), 40, false, false),
+                ]),
+                repeat: Repeat::Once,
+                cancel_on_release: false,
+            },
+        )]);
+        let t0 = Instant::now();
+        m.input(P1, t0);
+        for n in (0..=500).step_by(10) {
+            assert_eq!(m.tick(ms(t0, n)).buttons, A, "at {n} ms");
+        }
+        m.input(0, ms(t0, 505));
+        m.tick(ms(t0, 510));
+        assert_eq!(m.tick(ms(t0, 520)).buttons, B);
+    }
+
+    #[test]
+    fn repeats_while_other_button_held() {
+        let mut m = machine(vec![bind(
+            Trigger::Press,
+            Action::Macro {
+                steps: steps(&[
+                    (Output::buttons(A), 20, false, false),
+                    (Output::default(), 20, false, false),
+                ]),
+                repeat: Repeat::WhileButton(0x08),
+                cancel_on_release: false,
+            },
+        )]);
+        let t0 = Instant::now();
+        m.input(0x08 | P1, t0);
+        assert_eq!(m.tick(ms(t0, 85)).buttons, A, "still looping");
+        m.input(P1, ms(t0, 90));
+        m.tick(ms(t0, 95));
+        assert_eq!(m.tick(ms(t0, 125)).buttons, 0, "stopped after the cycle");
+    }
+
+    #[test]
+    fn play_runs_once_without_binding() {
+        let mut m = machine(vec![]);
+        let t0 = Instant::now();
+        m.play(steps(&[(Output::buttons(A), 30, false, false)]), t0);
+        assert_eq!(m.tick(ms(t0, 10)).buttons, A);
+        assert_eq!(m.tick(ms(t0, 40)).buttons, 0);
+        assert!(!m.busy());
+    }
+
     #[test]
     fn remap_lasts_while_held() {
         let mut m = machine(vec![bind(
@@ -377,10 +553,12 @@ mod tests {
             Step {
                 out: Output::buttons(A),
                 ms: 40,
+                ..Default::default()
             },
             Step {
                 out: Output::buttons(B),
                 ms: 40,
+                ..Default::default()
             },
         ];
         let mut m = machine(vec![bind(

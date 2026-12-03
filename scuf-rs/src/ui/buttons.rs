@@ -398,10 +398,15 @@ fn convert(old: &Action, new: Action) -> Action {
             Some(out),
         ) if !out.is_empty() => Action::Macro {
             steps: vec![
-                Step { out, ms: 40 },
+                Step {
+                    out,
+                    ms: 40,
+                    ..Default::default()
+                },
                 Step {
                     out: Output::default(),
                     ms: 20,
+                    ..Default::default()
                 },
             ],
             repeat,

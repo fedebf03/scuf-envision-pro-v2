@@ -98,10 +98,16 @@ impl Output {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub out: Output,
     pub ms: u32,
+    /// Sticks/triggers move gradually from the previous step's values instead of jumping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ramp: bool,
+    /// After `ms`, keep this step while the triggering button is still held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub until_release: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +153,8 @@ pub enum Repeat {
     Times(u32),
     WhileHeld,
     UntilPressedAgain,
+    /// Loops while another extra button (this bit) is held.
+    WhileButton(u16),
 }
 
 impl Repeat {
@@ -156,6 +164,7 @@ impl Repeat {
             Repeat::Times(_) => "N veces",
             Repeat::WhileHeld => "Mientras lo mantengo",
             Repeat::UntilPressedAgain => "Hasta volver a apretar",
+            Repeat::WhileButton(_) => "Mientras otro botón esté apretado",
         }
     }
 }
@@ -198,10 +207,12 @@ impl Action {
                     Step {
                         out: Output::buttons(0x1000),
                         ms: 40,
+                        ..Default::default()
                     },
                     Step {
                         out: Output::default(),
                         ms: 20,
+                        ..Default::default()
                     },
                 ],
                 repeat: Repeat::Once,
@@ -426,26 +437,32 @@ impl Default for Config {
                 Step {
                     out: Output::buttons(0x4000),
                     ms: 40,
+                    ..Default::default()
                 },
                 Step {
                     out: Output::default(),
                     ms: 20,
+                    ..Default::default()
                 },
                 Step {
                     out: Output::buttons(0x1000),
                     ms: 40,
+                    ..Default::default()
                 },
                 Step {
                     out: Output::default(),
                     ms: 20,
+                    ..Default::default()
                 },
                 Step {
                     out: Output::buttons(0x2000),
                     ms: 40,
+                    ..Default::default()
                 },
                 Step {
                     out: Output::default(),
                     ms: 20,
+                    ..Default::default()
                 },
             ],
             repeat: Repeat::Once,
