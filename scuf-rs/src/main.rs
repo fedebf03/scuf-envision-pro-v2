@@ -4,41 +4,50 @@ mod autostart;
 mod config;
 mod device;
 mod engine;
+mod logo;
 mod machine;
 mod tray;
 mod ui;
 mod watcher;
 mod xinput;
 
+pub const APP_NAME: &str = "SCUF ENVISION PRO v2";
+
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 fn main() -> eframe::Result {
+    // --preview: UI only, never touches the controller (for screenshots next to a running instance).
+    let preview = std::env::args().any(|a| a == "--preview");
     // A second instance would fight over the controller.
     let name: Vec<u16> = "Local\\ScufMacrosSingleInstance\0".encode_utf16().collect();
     let _mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if !preview && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Ok(());
     }
 
-    let config = config::load();
+    let mut config = config::load();
+    if preview {
+        config.enabled = false;
+    }
     let minimized = config.start_minimized || std::env::args().any(|a| a == "--minimized");
     let icon = egui::IconData {
-        rgba: tray::icon_rgba(64),
+        rgba: logo::logo_rgba(64, [34, 211, 238]),
         width: 64,
         height: 64,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SCUF Macros")
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_title(APP_NAME)
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_decorations(false)
             .with_icon(icon)
             .with_visible(!minimized),
         ..Default::default()
     };
     eframe::run_native(
-        "SCUF Macros",
+        APP_NAME,
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, config)))),
     )

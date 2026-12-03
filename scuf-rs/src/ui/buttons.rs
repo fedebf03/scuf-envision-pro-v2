@@ -1,25 +1,21 @@
-//! "Botones" page: pick an extra button, edit what it does on each layer.
+//! "Botones" page: the controller drawing to pick a button, and the editor of what it does.
 
-use super::{App, theme, widgets};
-use crate::config::{Action, Binding, Output, Repeat, Step, Trigger};
+use super::theme::{self, icons};
+use super::{App, MacroRef, macro_edit, pad_art, widgets};
+use crate::config::{self, Action, Binding, Output, SavedMacro, Step, Trigger};
 use crate::engine::Status;
 use egui::{RichText, Ui};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-const GROUPS: &[(&str, &[&str])] = &[
-    ("Paletas traseras", &["P1", "P2", "P3", "P4"]),
-    ("Botones laterales", &["S1", "S2"]),
-    ("G-keys", &["G1", "G2", "G3", "G4", "G5"]),
-];
+use std::sync::atomic::Ordering;
 
 pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
-    ui.heading("Botones");
-    ui.label(RichText::new("Elegí un botón extra y definí qué hace. Se guarda solo.").color(theme::WEAK));
-    ui.add_space(10.0);
+    theme::page_header(
+        ui,
+        "Botones",
+        "Tocá un botón en el dibujo para elegir qué hace. Todo se guarda solo.",
+    );
 
     ui.horizontal(|ui| {
-        ui.label("Perfil:");
+        ui.label(theme::icon(icons::PROFILE, 15.0).color(theme::WEAK));
         let current = app.config.profiles[app.config.active_profile].name.clone();
         egui::ComboBox::from_id_salt("profile")
             .selected_text(current)
@@ -28,8 +24,8 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                     ui.selectable_value(&mut app.config.active_profile, i, &p.name);
                 }
             });
-        ui.add_space(16.0);
-        ui.label("Capa:");
+        ui.add_space(18.0);
+        ui.label(theme::icon(icons::LAYERS, 15.0).color(theme::WEAK));
         for layer in 0..=3u8 {
             let label = if layer == 0 {
                 "Base".to_string()
@@ -43,119 +39,111 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
     });
     if app.sel_layer > 0 {
         ui.label(
-            RichText::new(
-                "En esta capa, los botones sin asignar usan lo de la Base. Activala con una acción \"Capa\".",
-            )
-            .small()
-            .color(theme::WEAK),
+            RichText::new("En esta capa, los botones sin asignar usan lo de la Base. Se activa con una acción «Capa».")
+                .small()
+                .color(theme::WEAK),
         );
     }
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
     let names: Vec<String> = app.config.buttons.iter().map(|b| b.name.clone()).collect();
     if app.sel_button >= names.len() {
         app.sel_button = 0;
     }
-
-    ui.columns(2, |cols| {
-        button_grid(app, &mut cols[0], status, &names);
-        let name = names[app.sel_button].clone();
-        editor(app, &mut cols[1], &name);
+    let avail = ui.available_width();
+    let art_w = (avail * 0.54).clamp(420.0, 640.0);
+    let editor_w = avail - art_w - 18.0;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(art_w);
+            theme::card().show(ui, |ui| {
+                let w = ui.available_width();
+                if let Some(name) = art(app, ui, status, w)
+                    && let Some(i) = names.iter().position(|n| n == name)
+                {
+                    app.sel_button = i;
+                    app.expanded_step = None;
+                }
+            });
+        });
+        ui.add_space(18.0);
+        ui.vertical(|ui| {
+            ui.set_width(editor_w);
+            let name = names[app.sel_button].clone();
+            editor(app, ui, &name);
+        });
     });
 }
 
-fn button_grid(app: &mut App, ui: &mut Ui, status: &Status, names: &[String]) {
-    const CARD_W: f32 = 118.0;
+fn art(app: &App, ui: &mut Ui, status: &Status, width: f32) -> Option<&'static str> {
     let profile = &app.config.profiles[app.config.active_profile];
-    // Card width + frame margins/stroke + item spacing.
-    let per_row = ((ui.available_width() + 8.0) / (CARD_W + 30.0 + 8.0)).floor().max(1.0) as usize;
-    for (title, group) in GROUPS {
-        theme::section_title(ui, title);
-        for row in group.chunks(per_row) {
-            ui.horizontal(|ui| {
-                for name in row.iter() {
-                    let Some(idx) = names.iter().position(|n| n == name) else {
-                        continue;
-                    };
-                    let bit = app.config.buttons[idx].bit;
-                    let pressed = status.extra & bit != 0;
-                    let selected = app.sel_button == idx;
-                    let summary = profile
-                        .bindings
-                        .iter()
-                        .filter(|b| b.button == *name && b.layer == app.sel_layer)
-                        .map(|b| b.action.summary())
-                        .next()
-                        .unwrap_or_else(|| "Sin asignar".into());
-                    let frame = theme::card()
-                        .fill(if selected { theme::ACCENT_DIM } else { theme::CARD })
-                        .stroke(egui::Stroke::new(
-                            if pressed { 2.0 } else { 1.0 },
-                            if pressed || selected {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ));
-                    let resp = frame
-                        .show(ui, |ui| {
-                            ui.set_width(CARD_W);
-                            ui.set_height(62.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(*name).size(20.0).strong().color(if pressed {
-                                    theme::ACCENT
-                                } else {
-                                    theme::TEXT
-                                }));
-                                ui.add(egui::Label::new(RichText::new(summary).small().color(theme::WEAK)).truncate());
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        app.sel_button = idx;
-                        app.expanded_step = None;
-                    }
-                }
-            });
+    let layer = app.sel_layer;
+    let selected = app
+        .config
+        .buttons
+        .get(app.sel_button)
+        .map(|b| b.name.as_str())
+        .unwrap_or("");
+    let look = |name: &str| {
+        let bit = app.config.buttons.iter().find(|b| b.name == name).map_or(0, |b| b.bit);
+        pad_art::Look {
+            pressed: status.extra & bit != 0,
+            selected: selected == name,
+            assigned: profile.bindings.iter().any(|b| b.button == name && b.layer == layer),
         }
-        ui.add_space(10.0);
-    }
+    };
+    let summary = |name: &str| {
+        profile
+            .bindings
+            .iter()
+            .find(|b| b.button == name && b.layer == layer)
+            .map(|b| b.action.summary())
+            .unwrap_or_else(|| "Sin asignar".into())
+    };
+    let a = pad_art::back_view(ui, width, look, summary);
+    ui.add_space(6.0);
+    let g = pad_art::g_strip(ui, width, look);
+    a.or(g)
 }
 
 fn editor(app: &mut App, ui: &mut Ui, name: &str) {
     let p = app.config.active_profile;
     let layer = app.sel_layer;
+    let indices: Vec<usize> = app.config.profiles[p]
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.button == name && b.layer == layer)
+        .map(|(i, _)| i)
+        .collect();
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(name).size(24.0).strong().color(theme::ACCENT));
-            ui.label(
-                RichText::new(if layer == 0 {
-                    "Base".into()
-                } else {
-                    format!("Capa {layer}")
-                })
-                .color(theme::WEAK),
-            );
+            ui.label(theme::bold(name, 30.0).color(theme::ACCENT));
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if layer == 0 {
+                        "Capa base".into()
+                    } else {
+                        format!("Capa {layer}")
+                    })
+                    .color(theme::WEAK),
+                );
+            });
         });
-        let indices: Vec<usize> = app.config.profiles[p]
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.button == name && b.layer == layer)
-            .map(|(i, _)| i)
-            .collect();
         if indices.is_empty() {
-            ui.label(RichText::new("Este botón no hace nada en esta capa.").color(theme::WEAK));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Este botón no hace nada todavía.").color(theme::WEAK));
         }
         let mut remove = None;
         for &i in &indices {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             egui::Frame::new()
                 .fill(theme::PANEL)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
                 .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(12))
+                .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if binding_editor(app, ui, p, i) {
@@ -166,13 +154,17 @@ fn editor(app: &mut App, ui: &mut Ui, name: &str) {
         if let Some(i) = remove {
             app.config.profiles[p].bindings.remove(i);
             app.expanded_step = None;
-            if app.rec_target.is_some_and(|(rp, rb)| rp == p && rb >= i) {
+            app.preview = None;
+            if let Some(MacroRef::Binding(rp, rb)) = app.rec_target
+                && rp == p
+                && rb >= i
+            {
                 app.rec_stop.store(true, Ordering::Relaxed);
                 app.rec_target = None;
             }
         }
-        ui.add_space(8.0);
-        if ui.button("➕  Agregar acción").clicked() {
+        ui.add_space(10.0);
+        if theme::icon_button(ui, icons::ADD, "Agregar acción").clicked() {
             let used: Vec<Trigger> = indices
                 .iter()
                 .map(|&i| app.config.profiles[p].bindings[i].trigger)
@@ -197,11 +189,32 @@ fn same_kind(a: &Trigger, b: &Trigger) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
+fn action_icon(a: &Action) -> &'static str {
+    match a {
+        Action::Remap { .. } => icons::SWITCH,
+        Action::Macro { .. } => icons::PLAY,
+        Action::Turbo { .. } => icons::BOLT,
+        Action::Toggle { .. } => icons::CHECK,
+        Action::Shift { .. } => icons::LAYERS,
+    }
+}
+
+fn trigger_help(t: &Trigger) -> &'static str {
+    match t {
+        Trigger::Press => "Empieza apenas lo apretás.",
+        Trigger::Release => "Se dispara cuando lo soltás.",
+        Trigger::Tap => "Solo si lo soltás rápido (sirve junto con pulsación larga).",
+        Trigger::LongPress { .. } => "Se dispara si lo mantenés apretado este tiempo.",
+        Trigger::DoubleTap { .. } => "Dos toques seguidos dentro de este tiempo.",
+    }
+}
+
 /// Returns true if the binding should be deleted.
 fn binding_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) -> bool {
     let mut delete = false;
     let binding = &mut app.config.profiles[p].bindings[i];
     ui.horizontal(|ui| {
+        ui.label(theme::icon(icons::CLOCK, 15.0).color(theme::WEAK));
         egui::ComboBox::from_id_salt(("trigger", i))
             .selected_text(binding.trigger.label())
             .show_ui(ui, |ui| {
@@ -214,33 +227,54 @@ fn binding_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) -> bool {
                     }
                 }
             });
-        match &mut binding.trigger {
-            Trigger::LongPress { ms } | Trigger::DoubleTap { ms } => {
-                ui.add(egui::DragValue::new(ms).range(100..=2000).suffix(" ms"));
-            }
-            _ => {}
+        if let Trigger::LongPress { ms } | Trigger::DoubleTap { ms } = &mut binding.trigger {
+            ui.add(egui::DragValue::new(ms).range(100..=2000).suffix(" ms"));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("🗑").on_hover_text("Eliminar").clicked() {
+            if ui
+                .button(theme::icon(icons::DELETE, 14.0))
+                .on_hover_text("Eliminar esta acción")
+                .clicked()
+            {
                 delete = true;
             }
         });
     });
+    ui.label(RichText::new(trigger_help(&binding.trigger)).small().color(theme::WEAK));
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         for def in Action::defaults() {
             let selected = std::mem::discriminant(&def) == std::mem::discriminant(&binding.action);
-            if widgets::chip(ui, def.label(), selected, theme::ACCENT) && !selected {
+            if widgets::chip_icon(ui, action_icon(&def), def.label(), selected) && !selected {
                 binding.action = convert(&binding.action, def);
             }
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     let is_macro = matches!(binding.action, Action::Macro { .. });
     match &mut binding.action {
-        Action::Remap { out } | Action::Toggle { out } => {
+        Action::Remap { out } => {
+            ui.label(
+                RichText::new("Mientras lo mantenés, el control aprieta:")
+                    .small()
+                    .color(theme::WEAK),
+            );
+            widgets::output_editor(ui, out);
+        }
+        Action::Toggle { out } => {
+            ui.label(
+                RichText::new("Un toque lo deja apretado, otro toque lo suelta:")
+                    .small()
+                    .color(theme::WEAK),
+            );
             widgets::output_editor(ui, out);
         }
         Action::Turbo { out, hz } => {
+            ui.label(
+                RichText::new("Mientras lo mantenés, repite rápido:")
+                    .small()
+                    .color(theme::WEAK),
+            );
             widgets::output_editor(ui, out);
             ui.add(egui::Slider::new(hz, 1.0..=30.0).text("pulsaciones por segundo"));
         }
@@ -261,7 +295,9 @@ fn binding_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) -> bool {
         Action::Macro { .. } => {}
     }
     if is_macro {
-        macro_editor(app, ui, p, i);
+        library_row(app, ui, p, i);
+        ui.add_space(4.0);
+        macro_edit::show(app, ui, MacroRef::Binding(p, i));
     }
     delete
 }
@@ -298,134 +334,53 @@ fn convert(old: &Action, new: Action) -> Action {
     }
 }
 
-fn macro_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) {
-    let recording_here = app.rec_target == Some((p, i));
-    let recording_any = app.rec_target.is_some();
-    let Action::Macro {
-        steps,
-        repeat,
-        cancel_on_release,
-    } = &mut app.config.profiles[p].bindings[i].action
-    else {
-        return;
-    };
-    ui.horizontal(|ui| {
-        ui.label("Repetir:");
-        egui::ComboBox::from_id_salt(("repeat", i))
-            .selected_text(repeat.label())
+/// Load a library macro into this binding, or save this binding's macro to the library.
+fn library_row(app: &mut App, ui: &mut Ui, p: usize, i: usize) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::icon(icons::FOLDER, 14.0).color(theme::WEAK));
+        let mut load = None;
+        egui::ComboBox::from_id_salt(("load_macro", i))
+            .selected_text("Cargar de la biblioteca…")
             .show_ui(ui, |ui| {
-                for r in [
-                    Repeat::Once,
-                    Repeat::Times(3),
-                    Repeat::WhileHeld,
-                    Repeat::UntilPressedAgain,
-                ] {
-                    if ui
-                        .selectable_label(std::mem::discriminant(repeat) == std::mem::discriminant(&r), r.label())
-                        .clicked()
-                    {
-                        *repeat = r;
+                if app.config.library.is_empty() {
+                    ui.label(RichText::new("La biblioteca está vacía").color(theme::WEAK));
+                }
+                for (k, m) in app.config.library.iter().enumerate() {
+                    if ui.selectable_label(false, &m.name).clicked() {
+                        load = Some(k);
                     }
                 }
             });
-        if let Repeat::Times(n) = repeat {
-            ui.add(egui::DragValue::new(n).range(1..=100).suffix(" veces"));
+        if let Some(k) = load {
+            let saved = app.config.library[k].clone();
+            app.config.profiles[p].bindings[i].action = saved.to_action();
+            app.expanded_step = None;
+            app.toast(icons::CHECK, theme::OK, format!("Cargada «{}»", saved.name));
         }
-    });
-    ui.checkbox(cancel_on_release, "Cortar la macro al soltar el botón");
-
-    ui.add_space(4.0);
-    let total: u32 = steps.iter().map(|s| s.ms).sum();
-    theme::section_title(ui, &format!("Pasos · {} ms en total", total));
-    let mut action: Option<(usize, i32)> = None; // (step, -1 up / +1 down / 0 delete)
-    for (si, step) in steps.iter_mut().enumerate() {
-        let expanded = app.expanded_step == Some((i, si));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{:>2}", si + 1)).monospace().color(theme::WEAK));
-            let text = if step.out.is_empty() {
-                "⏸  Espera".to_string()
-            } else {
-                step.out.describe()
-            };
-            let color = if step.out.is_empty() { theme::WEAK } else { theme::TEXT };
-            if ui
-                .add(egui::Button::new(RichText::new(text).color(color)).min_size(egui::vec2(170.0, 26.0)))
-                .clicked()
-            {
-                app.expanded_step = if expanded { None } else { Some((i, si)) };
-            }
-            ui.add(egui::DragValue::new(&mut step.ms).range(1..=10000).suffix(" ms"));
-            if ui.small_button("⬆").clicked() {
-                action = Some((si, -1));
-            }
-            if ui.small_button("⬇").clicked() {
-                action = Some((si, 1));
-            }
-            if ui.small_button("✖").clicked() {
-                action = Some((si, 0));
-            }
-        });
-        if expanded {
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: 28,
-                    ..Default::default()
-                })
-                .show(ui, |ui| {
-                    widgets::output_editor(ui, &mut step.out);
-                });
-        }
-    }
-    if let Some((si, dir)) = action {
-        match dir {
-            0 => {
-                steps.remove(si);
-                app.expanded_step = None;
-            }
-            -1 if si > 0 => steps.swap(si, si - 1),
-            1 if si + 1 < steps.len() => steps.swap(si, si + 1),
-            _ => {}
-        }
-    }
-    ui.horizontal(|ui| {
-        if ui.button("➕ Botón").clicked() {
-            steps.push(Step {
-                out: Output::buttons(0x1000),
-                ms: 40,
-            });
-            app.expanded_step = Some((i, steps.len() - 1));
-        }
-        if ui.button("➕ Espera").clicked() {
-            steps.push(Step {
-                out: Output::default(),
-                ms: 50,
-            });
-        }
-        if recording_here {
-            let rec = app.recording.lock().unwrap();
-            let n = rec.steps.len();
-            drop(rec);
-            if ui.button(RichText::new("⏹ Detener").color(theme::BAD)).clicked() {
-                app.rec_stop.store(true, Ordering::Relaxed);
-            }
-            ui.label(RichText::new(format!("Grabando… {n} pasos")).color(theme::BAD));
-        } else if ui
-            .add_enabled(!recording_any, egui::Button::new("⏺ Grabar desde el control"))
-            .clicked()
+        if theme::icon_button(ui, icons::SAVE, "Guardar en biblioteca").clicked()
+            && let Action::Macro {
+                steps,
+                repeat,
+                cancel_on_release,
+            } = &app.config.profiles[p].bindings[i].action
         {
-            app.rec_stop = Arc::new(AtomicBool::new(false));
-            let ctx = ui.ctx().clone();
-            crate::xinput::record(app.recording.clone(), app.rec_stop.clone(), move || {
-                ctx.request_repaint()
-            });
-            app.rec_target = Some((p, i));
+            let base = format!(
+                "{} · {}",
+                app.config.profiles[p].bindings[i].button, app.config.profiles[p].name
+            );
+            let name = config::unique_name(&base, app.config.library.iter().map(|m| m.name.as_str()));
+            let saved = SavedMacro {
+                name: name.clone(),
+                steps: steps.clone(),
+                repeat: *repeat,
+                cancel_on_release: *cancel_on_release,
+            };
+            app.config.library.push(saved);
+            app.toast(
+                icons::SAVE,
+                theme::ACCENT,
+                format!("Guardada en la biblioteca como «{name}»"),
+            );
         }
     });
-    if recording_here {
-        ui.label(
-            RichText::new("Hacé la secuencia en el control. Se detiene sola tras 1,5 s sin tocar nada.")
-                .small()
-                .color(theme::WEAK),
-        );
-    }
 }

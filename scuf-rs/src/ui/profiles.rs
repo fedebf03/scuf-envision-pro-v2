@@ -1,15 +1,18 @@
 //! "Perfiles" page: create/rename/delete profiles and the games that switch to them.
 
-use super::{App, theme, widgets};
+use super::theme::{self, icons};
+use super::{App, widgets};
 use crate::config::Profile;
 use crate::engine::Status;
 use egui::{RichText, Ui};
 
+const PROFILE_EXT: &str = "scufperfil";
+
 pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
-    ui.heading("Perfiles");
-    ui.label(
-        RichText::new("Cada perfil tiene sus propias asignaciones. Pueden activarse solos según el juego.")
-            .color(theme::WEAK),
+    theme::page_header(
+        ui,
+        "Perfiles",
+        "Cada perfil tiene sus propias asignaciones. Pueden activarse solos según el juego.",
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -54,7 +57,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("➕ Nuevo perfil").clicked() {
+            if theme::icon_button(ui, icons::ADD, "Nuevo").clicked() {
                 app.config.profiles.push(Profile {
                     name: format!("Perfil {}", app.config.profiles.len() + 1),
                     games: vec![],
@@ -62,7 +65,27 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                 });
                 app.sel_profile = app.config.profiles.len() - 1;
             }
-            if ui.button("📋 Duplicar").clicked() {
+            if theme::icon_button(ui, icons::FOLDER, "Importar").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Perfil SCUF", &[PROFILE_EXT])
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            {
+                match crate::config::import_profile(&path) {
+                    Ok(mut profile) => {
+                        profile.name = crate::config::unique_name(
+                            &profile.name,
+                            app.config.profiles.iter().map(|p| p.name.as_str()),
+                        );
+                        let name = profile.name.clone();
+                        app.config.profiles.push(profile);
+                        app.sel_profile = app.config.profiles.len() - 1;
+                        app.toast(icons::CHECK, theme::OK, format!("Perfil «{name}» importado"));
+                    }
+                    Err(e) => app.toast(icons::WARNING, theme::BAD, format!("No se pudo importar: {e}")),
+                }
+            }
+            if theme::icon_button(ui, icons::COPY, "Duplicar").clicked() {
                 let mut copy = app.config.profiles[app.sel_profile].clone();
                 copy.name = format!("{} (copia)", copy.name);
                 copy.games.clear();
@@ -83,7 +106,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             for (gi, g) in app.config.profiles[sel].games.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(g);
-                    if ui.small_button("✖").clicked() {
+                    if ui.small_button(theme::icon(icons::CLOSE, 11.0)).clicked() {
                         remove = Some(gi);
                     }
                 });
@@ -121,17 +144,49 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                 if ui
                     .add_enabled(
                         app.config.active_profile != sel,
-                        egui::Button::new("⭐ Usar como predeterminado"),
+                        egui::Button::new((
+                            theme::icon(icons::STAR, 14.0),
+                            RichText::new("Usar como predeterminado"),
+                        )),
                     )
                     .clicked()
                 {
                     app.config.active_profile = sel;
                 }
+                if theme::icon_button(ui, icons::SAVE, "Exportar").clicked() {
+                    let profile = app.config.profiles[sel].clone();
+                    let clean: String = profile
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == ' ' || c == '-' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Perfil SCUF", &[PROFILE_EXT])
+                        .set_file_name(format!("{}.{PROFILE_EXT}", clean.trim()))
+                        .save_file()
+                    {
+                        match crate::config::export_profile(&path, &profile) {
+                            Ok(()) => {
+                                app.toast(icons::CHECK, theme::OK, format!("Perfil «{}» exportado", profile.name))
+                            }
+                            Err(e) => app.toast(icons::WARNING, theme::BAD, format!("No se pudo exportar: {e}")),
+                        }
+                    }
+                }
                 let can_delete = app.config.profiles.len() > 1;
                 if ui
                     .add_enabled(
                         can_delete,
-                        egui::Button::new(RichText::new("🗑 Eliminar").color(theme::BAD)),
+                        egui::Button::new((
+                            theme::icon(icons::DELETE, 14.0).color(theme::BAD),
+                            RichText::new("Eliminar").color(theme::BAD),
+                        )),
                     )
                     .clicked()
                 {

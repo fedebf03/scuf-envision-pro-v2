@@ -243,6 +243,87 @@ impl Action {
     }
 }
 
+/// A macro stored in the library, reusable across buttons and profiles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMacro {
+    pub name: String,
+    pub steps: Vec<Step>,
+    #[serde(default = "repeat_once")]
+    pub repeat: Repeat,
+    #[serde(default)]
+    pub cancel_on_release: bool,
+}
+
+fn repeat_once() -> Repeat {
+    Repeat::Once
+}
+
+impl SavedMacro {
+    pub fn to_action(&self) -> Action {
+        Action::Macro {
+            steps: self.steps.clone(),
+            repeat: self.repeat,
+            cancel_on_release: self.cancel_on_release,
+        }
+    }
+
+    pub fn total_ms(&self) -> u32 {
+        self.steps.iter().map(|s| s.ms).sum()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MacroFile {
+    scuf_macros: u32,
+    macros: Vec<SavedMacro>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProfileFile {
+    scuf_profile: u32,
+    profile: Profile,
+}
+
+pub fn export_macros(path: &std::path::Path, macros: &[SavedMacro]) -> Result<(), String> {
+    let file = MacroFile {
+        scuf_macros: 1,
+        macros: macros.to_vec(),
+    };
+    std::fs::write(path, serde_json::to_string_pretty(&file).expect("serializes")).map_err(|e| e.to_string())
+}
+
+pub fn import_macros(path: &std::path::Path) -> Result<Vec<SavedMacro>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let file: MacroFile = serde_json::from_str(&text).map_err(|_| "no es un archivo de macros válido".to_string())?;
+    Ok(file.macros)
+}
+
+pub fn export_profile(path: &std::path::Path, profile: &Profile) -> Result<(), String> {
+    let file = ProfileFile {
+        scuf_profile: 1,
+        profile: profile.clone(),
+    };
+    std::fs::write(path, serde_json::to_string_pretty(&file).expect("serializes")).map_err(|e| e.to_string())
+}
+
+pub fn import_profile(path: &std::path::Path) -> Result<Profile, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let file: ProfileFile = serde_json::from_str(&text).map_err(|_| "no es un archivo de perfil válido".to_string())?;
+    Ok(file.profile)
+}
+
+/// `base`, or `base (2)`, `base (3)`… so it does not collide with `taken`.
+pub fn unique_name<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    let exists = |n: &str| taken.clone().any(|t| t.eq_ignore_ascii_case(n));
+    if !exists(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|i| format!("{base} ({i})"))
+        .find(|n| !exists(n))
+        .expect("infinite range")
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub button: String,
@@ -274,6 +355,8 @@ pub struct Config {
     pub buttons: Vec<ButtonDef>,
     pub profiles: Vec<Profile>,
     pub active_profile: usize,
+    #[serde(default)]
+    pub library: Vec<SavedMacro>,
     #[serde(default = "yes")]
     pub auto_switch: bool,
     /// While any of these processes runs, the app releases the controller completely.
@@ -337,6 +420,15 @@ impl Default for Config {
             repeat: Repeat::Once,
             cancel_on_release: false,
         };
+        let library = match &macro_xab {
+            Action::Macro { steps, .. } => vec![SavedMacro {
+                name: "X › A › B".into(),
+                steps: steps.clone(),
+                repeat: Repeat::Once,
+                cancel_on_release: false,
+            }],
+            _ => vec![],
+        };
         Config {
             buttons: bits
                 .iter()
@@ -356,6 +448,7 @@ impl Default for Config {
                 }],
             }],
             active_profile: 0,
+            library,
             auto_switch: true,
             protected_games: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             start_with_windows: false,

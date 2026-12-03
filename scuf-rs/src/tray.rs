@@ -1,5 +1,6 @@
 //! System tray icon with a small menu. Events are forwarded to the UI through a channel.
 
+use crate::logo::logo_rgba;
 use crossbeam_channel::{Receiver, unbounded};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -10,34 +11,41 @@ pub enum TrayMsg {
     Quit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Active,
+    Idle,
+    Problem,
+}
+
+impl TrayState {
+    fn color(self) -> [u8; 3] {
+        match self {
+            TrayState::Active => [34, 211, 238],
+            TrayState::Idle => [120, 128, 142],
+            TrayState::Problem => [248, 113, 113],
+        }
+    }
+
+    fn tooltip(self) -> String {
+        let detail = match self {
+            TrayState::Active => "macros activas",
+            TrayState::Idle => "en pausa",
+            TrayState::Problem => "iCUE abierto",
+        };
+        format!("{} · {detail}", crate::APP_NAME)
+    }
+}
+
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     enabled_item: CheckMenuItem,
+    state: TrayState,
     pub rx: Receiver<TrayMsg>,
 }
 
-/// Round accent-colored badge used for the tray and window icons.
-pub fn icon_rgba(size: u32) -> Vec<u8> {
-    let mut px = Vec::with_capacity((size * size * 4) as usize);
-    let c = size as f32 / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt() / c;
-            let (r, g, b, a) = if d > 1.0 {
-                (0, 0, 0, 0)
-            } else if d > 0.78 {
-                (34, 211, 238, 255)
-            } else if d > 0.62 {
-                (15, 17, 21, 255)
-            } else if d > 0.36 {
-                (34, 211, 238, 255)
-            } else {
-                (15, 17, 21, 255)
-            };
-            px.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    px
+fn icon_for(state: TrayState) -> Option<tray_icon::Icon> {
+    tray_icon::Icon::from_rgba(logo_rgba(32, state.color()), 32, 32).ok()
 }
 
 impl Tray {
@@ -49,14 +57,15 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[&show, &enabled_item, &PredefinedMenuItem::separator(), &quit])
             .map_err(|e| e.to_string())?;
-        let icon = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).map_err(|e| e.to_string())?;
-        let tray = TrayIconBuilder::new()
-            .with_tooltip("SCUF Macros")
-            .with_icon(icon)
+        let state = TrayState::Idle;
+        let mut builder = TrayIconBuilder::new()
+            .with_tooltip(state.tooltip())
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|e| e.to_string())?;
+            .with_menu_on_left_click(false);
+        if let Some(icon) = icon_for(state) {
+            builder = builder.with_icon(icon);
+        }
+        let icon = builder.build().map_err(|e| e.to_string())?;
 
         let (tx, rx) = unbounded();
         let wake = std::sync::Arc::new(wake);
@@ -87,13 +96,23 @@ impl Tray {
             }
         }));
         Ok(Tray {
-            _icon: tray,
+            icon,
             enabled_item,
+            state,
             rx,
         })
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled_item.set_checked(enabled);
+    }
+
+    pub fn set_state(&mut self, state: TrayState) {
+        if state == self.state {
+            return;
+        }
+        self.state = state;
+        let _ = self.icon.set_icon(icon_for(state));
+        let _ = self.icon.set_tooltip(Some(state.tooltip()));
     }
 }

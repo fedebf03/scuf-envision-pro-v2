@@ -17,6 +17,20 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool, color: Color32) -> bool {
     ui.add(button).clicked()
 }
 
+/// Chip with a Fluent icon. Returns true when clicked.
+pub fn chip_icon(ui: &mut Ui, icon: &str, label: &str, on: bool) -> bool {
+    let color = if on { theme::BG } else { theme::TEXT };
+    let button = egui::Button::new((
+        theme::icon(icon, 13.0).color(color),
+        egui::RichText::new(label).strong().color(color),
+    ))
+    .fill(if on { theme::ACCENT } else { theme::CARD })
+    .stroke(Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER }))
+    .corner_radius(CornerRadius::same(14))
+    .min_size(vec2(44.0, 30.0));
+    ui.add(button).clicked()
+}
+
 /// Draggable 2D stick. `x`/`y` in -32768..=32767 (y up).
 fn stick_pad(ui: &mut Ui, x: &mut i16, y: &mut i16) {
     let size = 96.0;
