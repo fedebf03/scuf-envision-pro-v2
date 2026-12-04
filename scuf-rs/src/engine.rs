@@ -354,9 +354,7 @@ impl Slot {
 
     fn close(mut self, release: bool) {
         crate::keys::release_all(&self.keys_down);
-        if let Some(m) = self.mouse.as_mut() {
-            m.release();
-        }
+        self.mouse = None; // stops its thread and lets go of any click
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.reader.join();
         if release { self.pad.release() } else { self.pad.forget() }
@@ -372,11 +370,21 @@ impl Slot {
     /// Injection, keepalive/health and battery. Returns a reason if the connection must be rebuilt.
     fn service(&mut self, config: &Config) -> Option<String> {
         let mut out = self.machine.tick(Instant::now());
-        if let Some(m) = self.mouse.as_mut() {
-            if m.probing() {
-                out.lt = Some(mouse::PROBE_LT);
+        // Mouse mode follows its latched binding ("Modo mouse" action of the active profile).
+        match (self.machine.mouse(), &self.mouse) {
+            (Some(speed), None) => {
+                self.mouse = Some(MouseMode::new(speed));
+                crate::log::event(&format!("{}: modo mouse activado", self.serial));
             }
-            m.tick(config.mouse.speed);
+            (None, Some(_)) => {
+                self.mouse = None;
+                crate::log::event(&format!("{}: modo mouse desactivado", self.serial));
+            }
+            (Some(speed), Some(m)) => m.set_speed(speed),
+            (None, None) => {}
+        }
+        if self.mouse.as_ref().is_some_and(|m| m.probing()) {
+            out.lt = Some(mouse::PROBE_LT);
         }
         if out != self.last_sent {
             match self.pad.send(&out) {
@@ -474,30 +482,13 @@ impl Slot {
         lighting::animated(self.applied.light_mode.unwrap_or_default())
     }
 
-    /// New extra-button state from the controller: mouse mode toggle, Reactive flash, macros.
-    fn input(&mut self, bits: u16, t: Instant, config: &Config) {
-        let toggle = config
-            .mouse
-            .button
-            .as_deref()
-            .and_then(|n| config.buttons.iter().find(|b| b.name == n))
-            .map_or(0, |b| b.bit);
-        if toggle != 0 && bits & toggle != 0 && self.extra & toggle == 0 {
-            match self.mouse.take() {
-                Some(mut m) => m.release(),
-                None => self.mouse = Some(MouseMode::new()),
-            }
-            crate::log::event(&format!(
-                "{}: modo mouse {}",
-                self.serial,
-                if self.mouse.is_some() { "activado" } else { "desactivado" }
-            ));
-        }
+    /// New extra-button state from the controller: Reactive flash and macros.
+    fn input(&mut self, bits: u16, t: Instant) {
         if bits & !self.extra != 0 {
             self.flash = Some(t);
         }
         self.extra = bits;
-        self.machine.input(bits & !toggle, t);
+        self.machine.input(bits, t);
     }
 
     /// Holding S1+S2 for 800 ms cycles this controller's profile.
@@ -673,10 +664,10 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         let busy = slots.iter().any(|s| s.machine.busy());
         let mouse = slots.iter().any(|s| s.mouse.is_some());
         let animated = slots.iter().any(|s| s.animated());
-        let timeout = Duration::from_millis(match (busy, mouse, animated) {
-            (true, ..) => 1,
-            (_, true, _) => 5,
-            (.., true) => 20,
+        // The pointer has its own thread; 20 ms is enough to end the probe and stream light effects.
+        let timeout = Duration::from_millis(match (busy, mouse || animated) {
+            (true, _) => 1,
+            (_, true) => 20,
             _ => 100,
         });
         select! {
@@ -718,7 +709,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             recv(in_rx) -> input => match input {
                 Ok(Input::Bits(key, bits, t)) => {
                     if let Some(s) = slots.iter_mut().find(|s| s.serial == key) {
-                        s.input(bits, t, &config);
+                        s.input(bits, t);
                     }
                 }
                 Ok(Input::Lost(key, e)) => {

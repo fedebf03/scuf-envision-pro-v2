@@ -271,6 +271,9 @@ pub enum Action {
         shift: bool,
         alt: bool,
     },
+    /// Latches mouse mode on this controller: left stick moves the Windows pointer (with acceleration),
+    /// L2/R2 click, right stick scrolls. The next trigger turns it off. `speed` 1-100.
+    Mouse { speed: u8 },
 }
 
 impl Action {
@@ -282,10 +285,11 @@ impl Action {
             Action::Toggle { .. } => "Mantener (toggle)",
             Action::Shift { .. } => "Capa (shift)",
             Action::Key { .. } => "Tecla / mouse",
+            Action::Mouse { .. } => "Modo mouse",
         }
     }
 
-    pub fn defaults() -> [Action; 6] {
+    pub fn defaults() -> [Action; 7] {
         [
             Action::Remap {
                 out: Output::buttons(0x1000),
@@ -320,6 +324,7 @@ impl Action {
                 shift: false,
                 alt: false,
             },
+            Action::Mouse { speed: 50 },
         ]
     }
 
@@ -353,6 +358,7 @@ impl Action {
                 }
                 format!("Tecla {s}{}", key_name(*vk))
             }
+            Action::Mouse { .. } => "Modo mouse (activa / desactiva)".into(),
         }
     }
 }
@@ -416,31 +422,6 @@ pub const LIGHT_MODES: [(LightMode, &str); 6] = [
     (LightMode::Battery, "Batería"),
     (LightMode::Reactive, "Reactivo"),
 ];
-
-/// "Modo mouse": the left stick moves the Windows pointer, L2/R2 click, the right stick scrolls.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MouseConfig {
-    /// Extra button (P1, S1, G3...) that turns it on and off on the controller that pressed it.
-    /// That button stops running its own binding. `None` = mouse mode disabled.
-    #[serde(default)]
-    pub button: Option<String>,
-    /// Pointer speed, 1-100.
-    #[serde(default = "default_mouse_speed")]
-    pub speed: u8,
-}
-
-fn default_mouse_speed() -> u8 {
-    50
-}
-
-impl Default for MouseConfig {
-    fn default() -> Self {
-        Self {
-            button: None,
-            speed: default_mouse_speed(),
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControllerConfig {
@@ -624,8 +605,6 @@ pub struct Config {
     /// Quit the app (instead of only releasing the controllers) when a protected game opens.
     #[serde(default)]
     pub exit_on_protected: bool,
-    #[serde(default)]
-    pub mouse: MouseConfig,
 }
 
 fn yes() -> bool {
@@ -723,7 +702,6 @@ impl Default for Config {
             enabled: true,
             combo_profile_switch: true,
             exit_on_protected: false,
-            mouse: MouseConfig::default(),
         }
     }
 }

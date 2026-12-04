@@ -104,6 +104,7 @@ impl Machine {
         let toggles = matches!(
             action,
             Action::Toggle { .. }
+                | Action::Mouse { .. }
                 | Action::Shift { latch: true, .. }
                 | Action::Macro {
                     repeat: Repeat::UntilPressedAgain,
@@ -259,6 +260,14 @@ impl Machine {
         }
     }
 
+    /// Pointer speed while a "Modo mouse" binding is latched on.
+    pub fn mouse(&self) -> Option<u8> {
+        self.active.iter().find_map(|a| match self.bindings[a.binding].action {
+            Action::Mouse { speed } => Some(speed),
+            _ => None,
+        })
+    }
+
     /// PC keys (virtual-key codes) that should be down right now.
     pub fn keys(&self) -> &[u16] {
         &self.keys
@@ -269,7 +278,7 @@ impl Machine {
         let timed = self.active.iter().any(|a| {
             !matches!(
                 self.bindings[a.binding].action,
-                Action::Toggle { .. } | Action::Shift { .. }
+                Action::Toggle { .. } | Action::Shift { .. } | Action::Mouse { .. }
             )
         });
         let pending = self
@@ -300,6 +309,7 @@ impl Machine {
                     alive.then(|| if on { *out } else { Output::default() })
                 }
                 Action::Toggle { out } => Some(*out),
+                Action::Mouse { .. } => Some(Output::default()),
                 Action::Key { vk, ctrl, shift, alt } => {
                     let alive = if a.held { !a.released } else { elapsed < PULSE };
                     if alive {
@@ -649,6 +659,22 @@ mod tests {
         assert_eq!(m.tick(ms(t0, 1000)).buttons, A);
         m.input(P1, ms(t0, 1100));
         assert_eq!(m.tick(ms(t0, 1101)).buttons, 0);
+    }
+
+    #[test]
+    fn mouse_mode_latches_without_pad_output() {
+        let mut m = machine(vec![bind(Trigger::Press, Action::Mouse { speed: 70 })]);
+        let t0 = Instant::now();
+        assert_eq!(m.mouse(), None);
+        m.input(P1, t0);
+        m.input(0, ms(t0, 50));
+        assert_eq!(m.tick(ms(t0, 1000)), Output::default());
+        assert_eq!(m.mouse(), Some(70));
+        assert!(!m.busy());
+        m.input(P1, ms(t0, 1100));
+        m.input(0, ms(t0, 1150));
+        m.tick(ms(t0, 1200));
+        assert_eq!(m.mouse(), None);
     }
 
     #[test]

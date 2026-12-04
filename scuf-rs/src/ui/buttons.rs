@@ -304,6 +304,7 @@ fn action_icon(a: &Action) -> &'static str {
         Action::Toggle { .. } => icons::CHECK,
         Action::Shift { .. } => icons::LAYERS,
         Action::Key { .. } => "\u{E765}",
+        Action::Mouse { .. } => icons::MOUSE,
     }
 }
 
@@ -420,6 +421,23 @@ fn binding_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) -> bool {
                 ui.checkbox(alt, "Alt");
             });
             ui.label(RichText::new("Ideal para push-to-talk, multimedia o atajos. En juegos protegidos se desactiva junto con todo lo demás.").small().color(theme::WEAK));
+        }
+        Action::Mouse { speed } => {
+            ui.label(
+                RichText::new(
+                    "Un toque convierte este control en mouse, otro toque lo vuelve a la normalidad. Stick \
+                     izquierdo: puntero (más rápido cuanto más lo empujás, y acelera si lo dejás al borde). \
+                     L2: clic izquierdo. R2: clic derecho. Stick derecho: scroll.",
+                )
+                .small()
+                .color(theme::WEAK),
+            );
+            ui.add(egui::Slider::new(speed, 1..=100).text("velocidad del puntero"));
+            ui.label(
+                RichText::new("El juego sigue recibiendo los sticks y gatillos: usalo en el escritorio o en menús.")
+                    .small()
+                    .color(theme::WEAK),
+            );
         }
         Action::Macro { .. } => {}
     }

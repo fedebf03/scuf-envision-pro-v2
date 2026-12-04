@@ -11,7 +11,7 @@ Macros multi-botón para el **SCUF Envision Pro** (`2E95:434D`) en Windows, habl
 - **Ajustes del control**: color, brillo y efectos de luz (fijo, respirar, arcoíris, alternar, batería, reactivo), vibración, curvas y zonas muertas de sticks y gatillos, eco y auto-apagado, medición de drift.
 - **Varios controles a la vez**, cada uno por cable o por su receptor inalámbrico; el mismo control se reconoce de las dos formas.
 - **Macros propias por control**: en *Botones*, cada control usa su perfil (botón *Perfil propio*) o el automático.
-- **Modo mouse**: un botón a elección (*Ajustes*) convierte el control en mouse: stick izquierdo mueve, L2/R2 clic izquierdo/derecho, stick derecho scroll.
+- **Modo mouse**: acción asignable en *Botones* a cualquier botón y por perfil (cada control decide si lo usa). Un toque lo activa: stick izquierdo mueve el puntero con aceleración, L2/R2 clic izquierdo/derecho, stick derecho scroll.
 - **Robusto**: verifica el modo del control cada 2 s y re-sincroniza solo, reconecta, el motor se reinicia si falla, registro en `eventos.log`.
 - **Juegos protegidos**: con FC, Battlefield, Apex, CoD, Valorant, Fortnite o un antitrampas abierto suelta el control (o se cierra).
 - Bandeja del sistema, inicio con Windows, deshacer/rehacer, copias diarias de la configuración.
