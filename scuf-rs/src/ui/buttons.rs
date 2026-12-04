@@ -100,6 +100,10 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                     let w = ui.available_width();
                     clicked = photo_art(app, ui, status, &tex, w);
                 });
+                ui.add_space(12.0);
+                if let Some(n) = assignments(app, ui, status) {
+                    clicked = Some(n);
+                }
             });
             ui.add_space(18.0);
             ui.vertical(|ui| {
@@ -178,6 +182,15 @@ impl Looks<'_> {
         (self.status.extra & bit != 0, selected, assigned)
     }
 
+    /// First action bound to `name` on the layer being edited.
+    fn action(&self, name: &str) -> Option<&Action> {
+        self.profile()
+            .bindings
+            .iter()
+            .find(|b| b.button == name && b.layer == self.app.sel_layer)
+            .map(|b| &b.action)
+    }
+
     fn summary(&self, name: &str) -> String {
         self.profile()
             .bindings
@@ -186,6 +199,96 @@ impl Looks<'_> {
             .map(|b| b.action.summary())
             .unwrap_or_else(|| "Sin asignar".into())
     }
+}
+
+/// Extra buttons grouped as on the controller, for the assignments panel.
+const GROUPS: [(&str, &[&str]); 3] = [
+    ("Paletas", &["P1", "P2", "P3", "P4"]),
+    ("Laterales", &["S1", "S2"]),
+    ("Teclas G", &["G1", "G2", "G3", "G4", "G5"]),
+];
+
+/// Under the photo: every extra button with what it does on the layer being edited. Clicking a row
+/// selects that button in the editor.
+fn assignments(app: &App, ui: &mut Ui, status: &Status) -> Option<&'static str> {
+    let looks = Looks { app, status };
+    let profile = looks.profile();
+    let layer = app.sel_layer;
+    let count = |name: &str| profile.bindings.iter().filter(|b| b.button == name && b.layer == layer).count();
+    let all: Vec<&'static str> = GROUPS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+    let used = all.iter().filter(|n| count(n) > 0).count();
+    let mut clicked = None;
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            theme::section_title(ui, "Asignaciones");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let layer_name = if layer == 0 { "capa base".to_string() } else { format!("capa {layer}") };
+                ui.label(RichText::new(format!("{used} de {} · {layer_name}", all.len())).small().color(theme::WEAK));
+            });
+        });
+        ui.add_space(2.0);
+        ui.columns(2, |cols| {
+            for (g, (title, names)) in GROUPS.iter().enumerate() {
+                let ui = &mut cols[if g < 2 { 0 } else { 1 }];
+                if g == 1 {
+                    ui.add_space(6.0);
+                }
+                ui.label(RichText::new(*title).small().color(theme::WEAK));
+                for name in names.iter() {
+                    if assignment_row(ui, &looks, name, count(name)) {
+                        clicked = Some(*name);
+                    }
+                }
+            }
+        });
+    });
+    clicked
+}
+
+/// One row of the assignments panel: name chip, action icon and summary. True when clicked.
+fn assignment_row(ui: &mut Ui, looks: &Looks, name: &str, bindings: usize) -> bool {
+    let (pressed, selected, assigned) = looks.look(name);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 7.0, theme::ACCENT_DIM);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 7.0, theme::CARD_HOVER);
+    }
+    // Name chip: solid when held on the controller, outlined when assigned, faint when free.
+    let chip = egui::Rect::from_min_size(rect.left_center() + egui::vec2(6.0, -10.0), egui::vec2(30.0, 20.0));
+    let (fill, stroke, text) = if pressed {
+        (theme::ACCENT, theme::ACCENT, theme::BG)
+    } else if assigned {
+        (theme::ACCENT.gamma_multiply(0.15), theme::ACCENT.gamma_multiply(0.8), theme::TEXT)
+    } else {
+        (theme::BG.gamma_multiply(0.5), theme::BORDER, theme::WEAK)
+    };
+    p.rect(chip, 6.0, fill, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    p.text(chip.center(), egui::Align2::CENTER_CENTER, name, theme::bold_font(12.0), text);
+    let x = chip.right() + 10.0;
+    match looks.action(name) {
+        Some(action) => {
+            p.text(egui::pos2(x + 7.0, rect.center().y), egui::Align2::CENTER_CENTER, action_icon(action), theme::icon_font(13.0), theme::ACCENT);
+            let extra = if bindings > 1 { format!("  +{}", bindings - 1) } else { String::new() };
+            let clip = egui::Rect::from_min_max(egui::pos2(x + 18.0, rect.top()), egui::pos2(rect.right() - 6.0, rect.bottom()));
+            ui.painter_at(clip).text(
+                egui::pos2(x + 20.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("{}{extra}", action.summary()),
+                egui::FontId::proportional(13.0),
+                theme::TEXT,
+            );
+        }
+        None => {
+            p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, "Sin asignar", egui::FontId::proportional(13.0), theme::WEAK.gamma_multiply(0.8));
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(looks.summary(name)).clicked()
 }
 
 fn photo_art(app: &App, ui: &mut Ui, status: &Status, tex: &egui::TextureHandle, width: f32) -> Option<&'static str> {
@@ -200,6 +303,7 @@ fn photo_art(app: &App, ui: &mut Ui, status: &Status, tex: &egui::TextureHandle,
             pressed,
             selected,
             assigned,
+            badge: looks.action(name).map(action_icon),
         };
         if photo::hotspot(ui, at(*pos), r, name, look, &looks.summary(name)) {
             clicked = Some(*name);
@@ -325,7 +429,7 @@ fn same_kind(a: &Trigger, b: &Trigger) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-fn action_icon(a: &Action) -> &'static str {
+pub(super) fn action_icon(a: &Action) -> &'static str {
     match a {
         Action::Remap { .. } => icons::SWITCH,
         Action::Macro { .. } => icons::PLAY,

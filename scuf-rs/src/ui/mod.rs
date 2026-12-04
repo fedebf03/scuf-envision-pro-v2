@@ -70,6 +70,8 @@ pub struct App {
     timeline: timeline::TimelineState,
     /// Macro being previewed on its timeline: (profile, binding, start).
     preview: Option<(MacroRef, Instant)>,
+    /// `--demo`: simulated controllers instead of the engine's status (screenshots, design work).
+    demo: bool,
     recording: Arc<Mutex<Recording>>,
     rec_stop: Arc<AtomicBool>,
     rec_target: Option<MacroRef>,
@@ -132,6 +134,7 @@ impl App {
             sel_macro: 0,
             timeline: Default::default(),
             preview: None,
+            demo: std::env::args().any(|a| a == "--demo"),
             recording: Arc::default(),
             rec_stop: Arc::default(),
             rec_target: None,
@@ -252,6 +255,14 @@ impl App {
 
     /// Toasts and tray icon follow engine status changes.
     /// Display name of a controller: the user's name for it, or "Control N".
+    /// Engine status, or two simulated controllers with `--demo`.
+    fn raw_status(&self) -> Status {
+        if self.demo {
+            return demo_status();
+        }
+        self.engine.status().clone()
+    }
+
     /// Profile the editors work on: the selected controller's own profile, else the general one.
     pub fn edit_profile(&self) -> usize {
         self.sel_device
@@ -408,40 +419,69 @@ impl App {
         for d in &status.devices {
             let selected = self.sel_device.as_deref() == Some(d.serial.as_str());
             let name = self.device_name(status, &d.serial);
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+            let profile = self.config.profiles.get(d.profile);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
             let p = ui.painter();
             if selected || resp.hovered() {
                 p.rect_filled(
                     rect,
-                    egui::CornerRadius::same(8),
+                    egui::CornerRadius::same(9),
                     if selected { theme::ACCENT_DIM } else { theme::CARD },
                 );
             }
+            if selected {
+                let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 10.0), egui::vec2(3.0, rect.height() - 20.0));
+                p.rect_filled(bar, 2.0, theme::ACCENT);
+            }
+            // Connection icon in a soft circle.
+            let ic = rect.left_center() + egui::vec2(22.0, 0.0);
+            p.circle_filled(ic, 14.0, theme::BG.gamma_multiply(0.6));
             let icon = if d.wireless { "\u{E701}" } else { icons::GAME };
-            let color = if selected { theme::ACCENT } else { theme::TEXT };
+            p.text(ic, egui::Align2::CENTER_CENTER, icon, theme::icon_font(14.0), if selected { theme::ACCENT } else { theme::TEXT });
+            // Name, then "● profile · cable/receptor".
+            let x = rect.left() + 44.0;
             p.text(
-                rect.left_center() + egui::vec2(12.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                icon,
-                egui::FontId::new(15.0, egui::FontFamily::Name("icons".into())),
-                color,
-            );
-            p.text(
-                rect.left_center() + egui::vec2(38.0, 0.0),
+                egui::pos2(x, rect.center().y - 8.0),
                 egui::Align2::LEFT_CENTER,
                 &name,
                 egui::FontId::proportional(14.0),
-                color,
+                if selected { theme::TEXT } else { theme::TEXT.gamma_multiply(0.9) },
             );
+            // Battery glyph + % at the right of the name line.
+            let top_y = rect.center().y - 8.0;
             if let Some(b) = d.info.battery {
+                let glyph = egui::Rect::from_min_size(egui::pos2(rect.right() - 32.0, top_y - 5.5), egui::vec2(22.0, 11.0));
+                theme::battery(p, glyph, b);
                 p.text(
-                    rect.right_center() - egui::vec2(10.0, 0.0),
+                    egui::pos2(glyph.left() - 4.0, top_y),
                     egui::Align2::RIGHT_CENTER,
-                    format!("{b} %"),
-                    egui::FontId::proportional(12.0),
-                    theme::WEAK,
+                    format!("{b}%"),
+                    egui::FontId::proportional(11.0),
+                    theme::battery_color(b),
                 );
             }
+            // Second line: "● profile · cable/receptor", clipped to the room left by the mouse badge.
+            let sub_y = rect.center().y + 10.0;
+            let mut sub_right = rect.right() - 10.0;
+            if d.mouse {
+                p.text(egui::pos2(sub_right - 7.0, sub_y), egui::Align2::CENTER_CENTER, icons::MOUSE, theme::icon_font(12.0), theme::ACCENT);
+                sub_right -= 18.0;
+            }
+            p.circle_filled(egui::pos2(x + 3.5, sub_y), 3.5, theme::profile_color(profile.and_then(|p| p.color)));
+            let clip = egui::Rect::from_min_max(egui::pos2(x + 10.0, rect.top()), egui::pos2(sub_right, rect.bottom()));
+            ui.painter_at(clip).text(
+                egui::pos2(x + 11.0, sub_y),
+                egui::Align2::LEFT_CENTER,
+                profile.map_or("—", |p| p.name.as_str()),
+                egui::FontId::proportional(11.5),
+                theme::WEAK,
+            );
+            let link = if d.wireless { "por receptor" } else { "por cable" };
+            let resp = resp.on_hover_text(if d.mouse {
+                format!("Conectado {link} · modo mouse activo")
+            } else {
+                format!("Conectado {link}")
+            });
             if resp.clicked() {
                 self.sel_device = Some(d.serial.clone());
             }
@@ -499,7 +539,7 @@ impl App {
                 .show(ui, |ui| ui.label(theme::bold("v2", 11.5).color(theme::BG)));
         });
         ui.add_space(18.0);
-        let global = self.engine.status().clone();
+        let global = self.raw_status();
         self.device_picker(ui, &global);
 
         let mut indicator_y = None;
@@ -608,7 +648,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        let status = self.engine.status().clone();
+        let status = self.raw_status();
         self.react_to_status(&status);
         if self.config.exit_on_protected && matches!(status.link, Link::Protected(_)) && !self.quitting {
             crate::log::event("juego protegido abierto: cerrando el programa");
@@ -628,7 +668,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let status = self.engine.status().view(self.sel_device.as_deref());
+        let status = self.raw_status().view(self.sel_device.as_deref());
         let ctx = ui.ctx().clone();
         chrome::resize_edges(&ctx);
         egui::Panel::top("titlebar")
@@ -674,5 +714,37 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist(true);
         self.engine.shutdown();
+    }
+}
+
+/// `--demo`: one wired controller and one through a receiver (low battery, mouse mode on), with P1
+/// held, so the sidebar, home cards and live highlights can be seen without hardware.
+fn demo_status() -> Status {
+    use crate::engine::{DeviceInfo, DeviceStatus};
+    let device = |serial: &str, wireless: bool, battery: u32, mouse: bool, extra: u16| DeviceStatus {
+        serial: serial.into(),
+        name: String::new(),
+        wireless,
+        pairing: None,
+        mouse,
+        profile: 0,
+        layer: 0,
+        extra,
+        output: Default::default(),
+        info: DeviceInfo {
+            firmware: Some("0.28.133".into()),
+            battery: Some(battery),
+            props: vec![(0x02, 660), (0x0b, 0)],
+        },
+        resyncs: 0,
+        reconnects: 0,
+    };
+    Status {
+        link: Link::Connected,
+        devices: vec![
+            device("DEMO-CABLE", false, 82, false, 0x0004),
+            device("DEMO-RECEPTOR", true, 14, true, 0),
+        ],
+        ..Default::default()
     }
 }

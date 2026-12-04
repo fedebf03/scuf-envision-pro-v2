@@ -51,7 +51,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // --preview: UI only, never touches the controller (for screenshots next to a running instance).
-    let preview = std::env::args().any(|a| a == "--preview");
+    // --demo: same, with two simulated controllers so every screen can be seen.
+    let preview = std::env::args().any(|a| a == "--preview" || a == "--demo");
     // A second instance would fight over the controller.
     let name: Vec<u16> = "Local\\ScufMacrosSingleInstance\0".encode_utf16().collect();
     let _mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };

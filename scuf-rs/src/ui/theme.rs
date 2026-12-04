@@ -74,6 +74,45 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).family(bold_family()).size(size)
 }
 
+/// Icon font for direct painting.
+pub fn icon_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, icon_family())
+}
+
+/// Bold font for direct painting.
+pub fn bold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, bold_family())
+}
+
+/// Color for a battery level: green, amber below 40 %, red below 20 %.
+pub fn battery_color(pct: u32) -> Color32 {
+    match pct {
+        0..=19 => BAD,
+        20..=39 => WARN,
+        _ => OK,
+    }
+}
+
+/// Small battery glyph (outline, terminal nub and fill by level) inside `rect`.
+pub fn battery(painter: &egui::Painter, rect: egui::Rect, pct: u32) {
+    let body = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 3.0, rect.max.y));
+    let nub = egui::Rect::from_center_size(
+        egui::pos2(rect.max.x - 1.0, rect.center().y),
+        egui::vec2(2.0, rect.height() * 0.45),
+    );
+    let color = battery_color(pct);
+    painter.rect_stroke(body, 2.5, egui::Stroke::new(1.2, TEXT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    painter.rect_filled(nub, 1.0, TEXT.gamma_multiply(0.6));
+    let inner = body.shrink(2.2);
+    let fill = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width() * pct.min(100) as f32 / 100.0, inner.height()));
+    painter.rect_filled(fill, 1.2, color);
+}
+
+/// Profile color as a `Color32`, or the accent when the profile has none.
+pub fn profile_color(c: Option<[u8; 3]>) -> Color32 {
+    c.map_or(ACCENT, |[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 pub fn button_color(name: &str) -> Color32 {
     match name {
         "A" => Color32::from_rgb(74, 222, 128),

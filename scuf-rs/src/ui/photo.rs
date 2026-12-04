@@ -109,6 +109,8 @@ pub struct Look {
     pub pressed: bool,
     pub selected: bool,
     pub assigned: bool,
+    /// Icon of the assigned action, drawn as a small medal on the marker.
+    pub badge: Option<&'static str>,
 }
 
 /// Draws the photo at `width` and returns its screen rect and a mapper from photo pixels to screen.
@@ -150,7 +152,13 @@ pub fn hotspot(ui: &mut Ui, center: Pos2, radius: f32, name: &str, look: Look, t
         )
     };
     p.circle(center, radius, fill, stroke);
-    let text_color = if look.pressed { theme::BG } else { theme::TEXT };
+    let text_color = if look.pressed {
+        theme::BG
+    } else if look.assigned || look.selected || hovered {
+        theme::TEXT
+    } else {
+        theme::TEXT.gamma_multiply(0.7)
+    };
     p.text(
         center,
         Align2::CENTER_CENTER,
@@ -158,6 +166,13 @@ pub fn hotspot(ui: &mut Ui, center: Pos2, radius: f32, name: &str, look: Look, t
         FontId::new(radius * 0.8, egui::FontFamily::Name("bold".into())),
         text_color,
     );
+    if let Some(icon) = look.badge {
+        // Medal at the top right with the action icon.
+        let c = center + vec2(radius * 0.78, -radius * 0.78);
+        let br = (radius * 0.55).max(7.0);
+        p.circle(c, br, theme::ACCENT, Stroke::new(1.5, theme::BG));
+        p.text(c, Align2::CENTER_CENTER, icon, theme::icon_font(br * 1.1), theme::BG);
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

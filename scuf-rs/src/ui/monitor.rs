@@ -30,6 +30,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                     pressed: status.extra & bit_of(name) != 0,
                     selected: false,
                     assigned: false,
+                    badge: None,
                 };
                 photo::hotspot(ui, at(*pos), r, name, look, "");
             }

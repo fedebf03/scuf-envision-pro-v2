@@ -17,6 +17,9 @@ pub struct TimelineState {
     pub resizing: Option<(usize, u32, f32, f32)>,
 }
 
+/// Triggers and sticks (soft violet), so analog steps read apart from buttons.
+const ANALOG: Color32 = Color32::from_rgb(196, 181, 253);
+
 fn block_color(step: &Step) -> Color32 {
     if step.out.is_empty() {
         return theme::BORDER;
@@ -25,7 +28,72 @@ fn block_color(step: &Step) -> Color32 {
         .iter()
         .find(|(_, b)| step.out.buttons & b != 0)
         .map(|(n, _)| theme::button_color(n))
-        .unwrap_or(theme::ACCENT)
+        .unwrap_or(ANALOG)
+}
+
+/// What a step presses, as pills: (label, color, round face button).
+fn pills(step: &Step) -> Vec<(String, Color32, bool)> {
+    let mut v: Vec<(String, Color32, bool)> = PAD_BUTTONS
+        .iter()
+        .filter(|(_, b)| step.out.buttons & b != 0)
+        .map(|(n, _)| {
+            let label = match *n {
+                "Arriba" => "↑",
+                "Abajo" => "↓",
+                "Izq" => "←",
+                "Der" => "→",
+                other => other,
+            };
+            (label.to_string(), theme::button_color(n), matches!(*n, "A" | "B" | "X" | "Y"))
+        })
+        .collect();
+    for (on, label) in [
+        (step.out.lt.is_some(), "LT"),
+        (step.out.rt.is_some(), "RT"),
+        (step.out.lx.is_some() || step.out.ly.is_some(), "LS"),
+        (step.out.rx.is_some() || step.out.ry.is_some(), "RS"),
+    ] {
+        if on {
+            v.push((label.into(), ANALOG, false));
+        }
+    }
+    v
+}
+
+/// Draws the pills centered at `center`; false (and nothing drawn) if they need more than `max_w`.
+fn draw_pills(p: &egui::Painter, center: egui::Pos2, pills: &[(String, Color32, bool)], max_w: f32) -> bool {
+    const H: f32 = 18.0;
+    const GAP: f32 = 3.0;
+    let font = theme::bold_font(11.0);
+    let widths: Vec<f32> = pills
+        .iter()
+        .map(|(label, _, face)| {
+            if *face {
+                H
+            } else {
+                p.layout_no_wrap(label.clone(), font.clone(), theme::TEXT).size().x + 10.0
+            }
+        })
+        .collect();
+    let total = widths.iter().sum::<f32>() + GAP * (pills.len().saturating_sub(1)) as f32;
+    if pills.is_empty() || total > max_w {
+        return false;
+    }
+    let mut x = center.x - total / 2.0;
+    for ((label, color, face), w) in pills.iter().zip(widths) {
+        let c = pos2(x + w / 2.0, center.y);
+        if *face {
+            // Xbox face button: solid colored circle with a dark letter.
+            p.circle_filled(c, H / 2.0, *color);
+            p.text(c, Align2::CENTER_CENTER, label, font.clone(), theme::BG);
+        } else {
+            let r = Rect::from_center_size(c, vec2(w, H));
+            p.rect(r, 9.0, color.gamma_multiply(0.16), Stroke::new(1.0, color.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+            p.text(c, Align2::CENTER_CENTER, label, font.clone(), theme::TEXT);
+        }
+        x += w + GAP;
+    }
+    true
 }
 
 fn short_label(step: &Step) -> String {
@@ -93,10 +161,11 @@ pub fn show(
     for (i, (s, r)) in steps.iter().zip(&rects).enumerate() {
         let sel = *selected == Some(i);
         let color = block_color(s);
+        // Dark tinted card with a colored top bar; waits stay flat and dim.
         let fill = if s.out.is_empty() {
             theme::CARD
         } else {
-            color.gamma_multiply(if sel { 0.95 } else { 0.55 })
+            color.gamma_multiply(if sel { 0.30 } else { 0.16 })
         };
         painter.rect(
             *r,
@@ -104,15 +173,22 @@ pub fn show(
             fill,
             Stroke::new(
                 if sel { 2.0 } else { 1.0 },
-                if sel { theme::TEXT } else { color.gamma_multiply(0.8) },
+                if sel { theme::TEXT } else { color.gamma_multiply(0.55) },
             ),
             egui::StrokeKind::Inside,
         );
+        if !s.out.is_empty() {
+            let bar = Rect::from_min_size(r.min + vec2(4.0, 3.0), vec2(r.width() - 8.0, 3.0));
+            painter.rect_filled(bar, CornerRadius::same(2), color);
+        }
         if s.ramp {
-            painter.line_segment(
-                [r.left_bottom() + vec2(4.0, -4.0), r.right_top() + vec2(-4.0, 4.0)],
-                Stroke::new(1.5, theme::TEXT.gamma_multiply(0.35)),
-            );
+            // Small rising wedge in the bottom-left corner: the value glides to the next step.
+            let o = r.left_bottom() + vec2(6.0, -6.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![o, o + vec2(14.0, 0.0), o + vec2(14.0, -9.0)],
+                color.gamma_multiply(0.8),
+                Stroke::NONE,
+            ));
         }
         if s.until_release {
             painter.text(
@@ -124,20 +200,23 @@ pub fn show(
             );
         }
         if r.width() > 30.0 {
-            let text_color = if s.out.is_empty() { theme::WEAK } else { theme::BG };
+            // Button pills when they fit, else the compact text label.
+            let top = r.center() - vec2(0.0, 6.0);
+            if !draw_pills(&painter, top, &pills(s), r.width() - 10.0) {
+                painter.text(
+                    top,
+                    Align2::CENTER_CENTER,
+                    short_label(s),
+                    FontId::proportional(12.5),
+                    if s.out.is_empty() { theme::WEAK } else { theme::TEXT },
+                );
+            }
             painter.text(
-                r.center() - vec2(0.0, 8.0),
-                Align2::CENTER_CENTER,
-                short_label(s),
-                FontId::proportional(12.5),
-                text_color,
-            );
-            painter.text(
-                r.center() + vec2(0.0, 10.0),
+                r.center() + vec2(0.0, 15.0),
                 Align2::CENTER_CENTER,
                 format!("{} ms", s.ms),
                 FontId::proportional(10.5),
-                text_color,
+                theme::WEAK,
             );
         }
         if !editable {
