@@ -159,6 +159,7 @@ Además, en modo software iCUE resuelve las asignaciones por software, igual que
 - **Prueba de resistencia** (`--stress N`): forzar modo hardware + re-sincronizar + reabrir handles cada 10 rondas → 500/500 recuperadas; tras ~cientos de cambios de modo seguidos el control puede dejar de responder ~1 s y se recupera reabriendo.
 - **Varios controles:** cada `\\.\ScufOneCtl<n>` (n = 0..4) devuelve en el IOCTL `0x22E848` el **serial USB** del control (UTF-16), igual al último segmento del device instance `USB\VID_2E95&PID_434D\<serial>`. Las colecciones HID de un mismo control comparten el prefijo de instancia (`9&21192933&0&000x`); el serial se obtiene subiendo dos padres en el árbol PnP (HID → interfaz MI_04 → dispositivo compuesto).
 - **Receptor:** PIDs `0x434E` (sin control) / `0x5046` (control emparejado), byte de enlace `0x09` en vez de `0x08` (según el informe externo y ZeroCue; **no probado** con hardware propio).
+- **Tira de luz:** el frame `02 08 06 00 1b 00 00 00` + 9R 9G 9B es una escritura al handle de archivo 0; sin abrirlo antes con `02 08 0d 00 01` (FileId 1, RealTimeRgbLightings) el control responde status `03` y no cambia el color. Con **modo eco** activo (prop `0x0b` = 1, se alterna con G5) la tira queda apagada aunque acepte el color (`re/rgb_probe.py`).
 
 ## Conflictos y trampas
 
