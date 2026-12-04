@@ -437,7 +437,7 @@ impl eframe::App for App {
                         Page::Device => device::show(self, ui, &status),
                         Page::Monitor => monitor::show(self, ui, &status),
                         Page::Profiles => profiles::show(self, ui, &status),
-                        Page::Settings => settings::show(self, ui),
+                        Page::Settings => settings::show(self, ui, &status),
                     });
             });
         self.draw_toasts(&ctx);

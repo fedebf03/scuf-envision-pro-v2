@@ -5,7 +5,7 @@ use super::{App, widgets};
 use crate::config::{self, DEFAULT_PROTECTED};
 use egui::{RichText, Ui};
 
-pub fn show(app: &mut App, ui: &mut Ui) {
+pub fn show(app: &mut App, ui: &mut Ui, status: &crate::engine::Status) {
     theme::page_header(
         ui,
         "Ajustes",
@@ -81,6 +81,69 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 widgets::toggle(ui, value);
                 ui.label(label);
             });
+        }
+    });
+    ui.add_space(10.0);
+
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(theme::icon(icons::SYNC, 16.0).color(theme::ACCENT));
+            theme::section_title(ui, "Salud de la conexión");
+        });
+        ui.horizontal(|ui| {
+            for (label, value) in [
+                ("Re-sincronizaciones", status.resyncs),
+                ("Reconexiones", status.reconnects),
+                ("Reinicios del motor", status.restarts),
+            ] {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(label).small().color(theme::WEAK));
+                    let color = if value == 0 { theme::OK } else { theme::WARN };
+                    ui.label(theme::bold(value.to_string(), 20.0).color(color));
+                });
+                ui.add_space(30.0);
+            }
+        });
+        ui.label(
+            RichText::new("Desde que se abrió el programa. Últimos eventos:")
+                .small()
+                .color(theme::WEAK),
+        );
+        let log = std::fs::read_to_string(config::dir().join("eventos.log")).unwrap_or_default();
+        let last: Vec<&str> = log.lines().rev().take(10).collect();
+        egui::Frame::new()
+            .fill(theme::PANEL)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if last.is_empty() {
+                    ui.label(RichText::new("Sin eventos").small().color(theme::WEAK));
+                }
+                for line in last.iter().rev() {
+                    ui.label(RichText::new(*line).monospace().size(12.0));
+                }
+            });
+        if theme::icon_button(ui, icons::COPY, "Copiar diagnóstico").clicked() {
+            let text = format!(
+                "SCUF ENVISION PRO v2 {}\nestado: {:?}\nre-sincronizaciones: {}, reconexiones: {}, reinicios: {}\n\n{}",
+                env!("CARGO_PKG_VERSION"),
+                status.link,
+                status.resyncs,
+                status.reconnects,
+                status.restarts,
+                log.lines()
+                    .rev()
+                    .take(200)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            ui.ctx().copy_text(text);
+            app.toast(icons::COPY, theme::OK, "Diagnóstico copiado al portapapeles");
         }
     });
     ui.add_space(10.0);

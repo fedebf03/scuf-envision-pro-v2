@@ -18,6 +18,18 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 fn main() -> eframe::Result {
+    // --stress N: forced-drop robustness test without UI; result in eventos.log.
+    if let Some(n) = std::env::args().skip_while(|a| a != "--stress").nth(1) {
+        let rounds = n.parse().unwrap_or(100);
+        log::event(&format!("stress: inicio ({rounds} rondas)"));
+        let t0 = std::time::Instant::now();
+        let (done, failures, reconnects) = device::stress(rounds, log::event);
+        log::event(&format!(
+            "stress: fin, {done} rondas, {failures} fallas sin recuperar, {reconnects} reconexiones, {:.1} s",
+            t0.elapsed().as_secs_f32()
+        ));
+        return Ok(());
+    }
     // --preview: UI only, never touches the controller (for screenshots next to a running instance).
     let preview = std::env::args().any(|a| a == "--preview");
     // A second instance would fight over the controller.

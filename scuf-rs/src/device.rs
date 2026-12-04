@@ -143,6 +143,15 @@ fn new_event() -> io::Result<Handle> {
     }
 }
 
+/// Outcome of a command that expects an ack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ack {
+    Ok(u32),
+    /// Non-zero status. `0x09` = controller is in hardware mode and rejects writes.
+    Rejected(u8),
+    NoReply,
+}
+
 /// Write side: Bragi commands and injection. Owned by the engine thread.
 pub struct Pad {
     cmd: Handle,
@@ -151,6 +160,8 @@ pub struct Pad {
     reply_event: Handle,
     ctl: Handle,
     analog_flags: [u16; 6],
+    /// Set when the controller was handed back (or is gone), so Drop does not touch it again.
+    released: bool,
 }
 
 impl Pad {
@@ -161,36 +172,41 @@ impl Pad {
         let replies = open(&col03, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
         let input = open(&find("col04").ok_or_else(missing)?, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
         let ctl = open(r"\\.\ScufOneCtl0", GENERIC_READ | GENERIC_WRITE, 0)?;
-        let pad = Pad {
+        let mut pad = Pad {
             cmd,
             replies,
             reply_event: new_event()?,
             ctl,
             analog_flags: [0; 6],
+            released: false,
         };
         // Like iCUE/ZeroCue: confirm the controller accepted software mode, retrying a few times.
         let mut ok = false;
         for _ in 0..3 {
-            pad.start_session(100, 100)?;
-            if pad.mode() == Some(2) {
+            if pad.start_session(100, 100) && pad.mode() == Some(2) {
                 ok = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         if !ok {
+            pad.released = true;
             return Err(io::Error::other("el control no aceptó el modo software"));
         }
         Ok((pad, Reader { input }))
     }
 
     /// Software mode + the rest of iCUE's session setup: rumble scales (without them the motors stay
-    /// silent; the mode change resets them) and trigger backend.
-    pub fn start_session(&self, rumble_l: u8, rumble_r: u8) -> io::Result<()> {
-        self.command(SOFTWARE_MODE)?;
-        self.set_prop(0x84, rumble_l as u32, 1)?;
-        self.set_prop(0x85, rumble_r as u32, 1)?;
-        self.set_prop(0xc0, 1, 1)
+    /// silent; the mode change resets them) and trigger backend. True if every command was acked.
+    pub fn start_session(&self, rumble_l: u8, rumble_r: u8) -> bool {
+        [
+            self.request(SOFTWARE_MODE),
+            self.set_prop(0x84, rumble_l as u32, 1),
+            self.set_prop(0x85, rumble_r as u32, 1),
+            self.set_prop(0xc0, 1, 1),
+        ]
+        .iter()
+        .all(|a| matches!(a, Ack::Ok(_)))
     }
 
     /// Current operating mode (property 0x03): 1 = hardware, 2 = software (host), 4 = sleep.
@@ -199,25 +215,51 @@ impl Pad {
         self.get_prop(0x03)
     }
 
-    /// `02 08 01 <prop> 00 <value LE, width bytes>`
-    pub fn set_prop(&self, prop: u8, value: u32, width: usize) -> io::Result<()> {
-        let mut b = vec![0x02, 0x08, 0x01, prop, 0x00];
-        b.extend_from_slice(&value.to_le_bytes()[..width.min(4)]);
-        self.command(&b)
+    /// Discards replies nobody waited for, so the next request reads its own ack.
+    fn drain(&self) {
+        let mut buf = [0u8; 65];
+        while let Ok(Some(_)) = read_timeout(self.replies.0, self.reply_event.0, &mut buf, 0) {}
     }
 
-    /// Reads a property; `None` if unsupported or no reply within 300 ms.
-    pub fn get_prop(&self, prop: u8) -> Option<u32> {
-        self.command(&[0x02, 0x08, 0x02, prop]).ok()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    /// Sends a command and waits (up to 150 ms) for the ack with the same opcode.
+    fn request(&self, bytes: &[u8]) -> Ack {
+        self.drain();
+        if self.command(bytes).is_err() {
+            return Ack::NoReply;
+        }
+        let opcode = bytes[2];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
         let mut buf = [0u8; 65];
         while std::time::Instant::now() < deadline {
-            let n = read_timeout(self.replies.0, self.reply_event.0, &mut buf, 100).ok()??;
-            if n >= 8 && buf[0] == 0x01 && buf[2] == 0x02 {
-                return (buf[3] == 0).then(|| u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]));
+            match read_timeout(self.replies.0, self.reply_event.0, &mut buf, 50) {
+                Ok(Some(n)) if n >= 4 && buf[0] == 0x01 && buf[2] == opcode => {
+                    let value = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    return if buf[3] == 0 {
+                        Ack::Ok(value)
+                    } else {
+                        Ack::Rejected(buf[3])
+                    };
+                }
+                Ok(_) => {}
+                Err(_) => return Ack::NoReply,
             }
         }
-        None
+        Ack::NoReply
+    }
+
+    /// `02 08 01 <prop> 00 <value LE, width bytes>`
+    pub fn set_prop(&self, prop: u8, value: u32, width: usize) -> Ack {
+        let mut b = vec![0x02, 0x08, 0x01, prop, 0x00];
+        b.extend_from_slice(&value.to_le_bytes()[..width.min(4)]);
+        self.request(&b)
+    }
+
+    /// Reads a property; `None` if unsupported, rejected or no reply.
+    pub fn get_prop(&self, prop: u8) -> Option<u32> {
+        match self.request(&[0x02, 0x08, 0x02, prop]) {
+            Ack::Ok(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// Uniform color of the light bar (the bar has 9 LEDs; the firmware only takes one color).
@@ -235,8 +277,14 @@ impl Pad {
         write(&self.cmd, &buf)
     }
 
-    pub fn keepalive(&self) -> io::Result<()> {
-        self.command(KEEPALIVE)
+    /// Keepalive with ack: `Rejected` means the controller fell back to hardware mode.
+    pub fn keepalive(&self) -> Ack {
+        self.request(KEEPALIVE)
+    }
+
+    /// Hands the controller back to hardware mode (forced drop for the stress test).
+    pub fn force_hardware_mode(&self) -> Ack {
+        self.request(HARDWARE_MODE)
     }
 
     fn ctl_write(&self, data: &[u8]) -> io::Result<()> {
@@ -288,10 +336,80 @@ impl Pad {
     }
 
     /// Clears injection and hands the paddles back to the controller firmware.
-    pub fn release(mut self) {
-        let _ = self.send(&Output::default());
-        let _ = self.command(HARDWARE_MODE);
+    pub fn release(self) {
+        // Drop does the work.
     }
+
+    /// The controller is gone: do not try to talk to it on drop.
+    pub fn forget(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for Pad {
+    /// Whatever way the connection ends (normal exit, error, panic unwinding), give the paddles back.
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let analog_off = [0u8; 12];
+            let _ = self.ctl_write(&analog_off);
+            let _ = self.ctl_write(&[0u8; 20]);
+            let _ = self.command(HARDWARE_MODE);
+        }
+    }
+}
+
+/// Repeatedly forces the controller out of software mode (and every 10 rounds reopens all handles)
+/// and checks it always comes back, reconnecting from scratch like the engine does when the
+/// controller stops answering. Returns (rounds, unrecovered failures, reconnections needed).
+pub fn stress(rounds: u32, log: impl Fn(&str)) -> (u32, u32, u32) {
+    let reopen = |log: &dyn Fn(&str), i: u32| -> Option<Pad> {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(10) {
+            if let Ok((p, _)) = Pad::open() {
+                return Some(p);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        log(&format!("stress {i}: no se pudo reconectar en 10 s"));
+        None
+    };
+    let (mut failures, mut reconnects) = (0, 0);
+    let Some(mut pad) = reopen(&log, 0) else {
+        return (0, 1, 0);
+    };
+    for i in 1..=rounds {
+        if i % 10 == 0 {
+            drop(pad);
+            match reopen(&log, i) {
+                Some(p) => pad = p,
+                None => return (i, failures + 1, reconnects),
+            }
+        }
+        let _ = pad.force_hardware_mode();
+        let dropped = pad.keepalive() != Ack::Ok(0) || pad.mode() != Some(2);
+        let mut recovered = (0..3).any(|_| pad.start_session(100, 100) && pad.mode() == Some(2));
+        if !recovered {
+            // Same as the engine: rebuild the connection from scratch.
+            reconnects += 1;
+            pad.forget();
+            match reopen(&log, i) {
+                Some(p) => {
+                    pad = p;
+                    recovered = true;
+                    log(&format!("stress {i}: recuperado reconectando"));
+                }
+                None => return (i, failures + 1, reconnects),
+            }
+        }
+        if !dropped || !recovered {
+            failures += 1;
+            log(&format!("stress {i}: caída detectada={dropped} recuperado={recovered}"));
+        }
+        // Real drops are rare; pace the rounds a little so the test stays realistic.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (rounds, failures, reconnects)
 }
 
 /// Read side: extra-button reports from col04 (overlapped, so it can be stopped).

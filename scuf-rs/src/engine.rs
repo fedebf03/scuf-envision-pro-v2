@@ -2,7 +2,7 @@
 //! It releases the controller (hardware mode) whenever macros are off, a protected game runs or iCUE is open.
 
 use crate::config::{self, Config, DeviceSettings, Output};
-use crate::device::{self, Pad};
+use crate::device::{self, Ack, Pad};
 use crate::machine::Machine;
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,10 @@ pub struct Status {
     pub device: Option<DeviceInfo>,
     /// Times the controller dropped out of software mode and was re-synced.
     pub resyncs: u32,
+    /// Times the connection was rebuilt from scratch.
+    pub reconnects: u32,
+    /// Times the engine thread crashed and was restarted.
+    pub restarts: u32,
 }
 
 /// What the controller reports about itself (read on connect).
@@ -152,7 +156,22 @@ impl Engine {
         let st = status.clone();
         let thread = std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || run(config, rx, st, notify))
+            .spawn(move || {
+                let notify = Arc::new(notify);
+                let mut restarts = 0u32;
+                loop {
+                    let (cfg, rx2, st2, n) = (config.clone(), rx.clone(), st.clone(), notify.clone());
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cfg, rx2, st2, move || n())));
+                    if result.is_ok() {
+                        break; // normal shutdown
+                    }
+                    restarts += 1;
+                    crate::log::event(&format!("el motor falló y se reinicia (vez {restarts})"));
+                    st.lock().unwrap_or_else(|e| e.into_inner()).restarts = restarts;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
             .expect("spawn engine");
         let watcher_tx = tx.clone();
         std::thread::Builder::new()
@@ -189,7 +208,6 @@ struct Connection {
     reader: JoinHandle<()>,
     last_keepalive: Instant,
     last_battery: Instant,
-    last_health: Instant,
     /// Consecutive health checks without a reply.
     misses: u8,
     applied: DeviceSettings,
@@ -226,7 +244,6 @@ impl Connection {
             reader,
             last_keepalive: Instant::now(),
             last_battery: Instant::now(),
-            last_health: Instant::now(),
             misses: 0,
             applied: settings.clone(),
             info,
@@ -236,9 +253,7 @@ impl Connection {
     fn close(self, release: bool) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.reader.join();
-        if release {
-            self.pad.release();
-        }
+        if release { self.pad.release() } else { self.pad.forget() }
     }
 }
 
@@ -261,6 +276,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
     let mut extra = 0u16;
     let mut error: Option<String> = None;
     let mut resyncs = 0u32;
+    let mut reconnects = 0u32;
 
     loop {
         let link = if !config.enabled {
@@ -283,7 +299,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                 last_sent = Output::default();
                 extra = 0;
             }
-        } else if conn.is_none() && last_attempt.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        } else if conn.is_none() && last_attempt.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
             last_attempt = Some(Instant::now());
             if device::is_present() {
                 match Connection::open(in_tx.clone(), &config.device) {
@@ -330,9 +346,15 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             processes: processes.clone(),
             device: conn.as_ref().map(|c| c.info.clone()),
             resyncs,
+            reconnects,
+            restarts: 0,
         };
         {
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            let new_status = Status {
+                restarts: s.restarts,
+                ..new_status
+            };
             if *s != new_status {
                 *s = new_status;
                 drop(s);
@@ -410,52 +432,57 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     Err(e) => lost = Some(format!("falló la inyección ({e})")),
                 }
             }
-            if c.last_keepalive.elapsed() >= Duration::from_secs(5) {
-                let _ = c.pad.keepalive();
-                // Software mode does not keep the light bar color on its own; refresh it.
-                if let Some(color) = c.applied.color {
-                    let _ = c.pad.set_color(color);
-                }
-                c.last_keepalive = Instant::now();
-            }
             if c.last_battery.elapsed() >= Duration::from_secs(60) {
                 c.info.battery = c.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
                 c.last_battery = Instant::now();
             }
-            // Health check: the controller silently falls back to hardware mode after a reset, sleep,
-            // USB suspend or a missed keepalive, and then stops reporting paddles. Avoid stalling a
-            // running macro unless it has been a while.
-            let due = c.last_health.elapsed() >= Duration::from_secs(if machine.busy() { 4 } else { 1 });
-            if lost.is_none() && due {
-                c.last_health = Instant::now();
-                match c.pad.mode() {
-                    Some(2) => c.misses = 0,
-                    Some(mode) => {
-                        crate::log::event(&format!("el control volvió a modo {mode}; re-sincronizando"));
-                        c.misses = 0;
-                        let [l, r] = c.applied.rumble.unwrap_or([100, 100]);
-                        if c.pad.start_session(l, r).is_ok() {
-                            apply_settings(
-                                &c.pad,
-                                &c.applied,
-                                &DeviceSettings {
-                                    rumble: c.applied.rumble,
-                                    ..Default::default()
-                                },
-                            );
-                            machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-                            last_sent = Output::default();
-                            let _ = c.pad.send(&last_sent);
-                            extra = 0;
-                            resyncs += 1;
-                        }
-                    }
-                    None => {
+            // Keepalive with ack every 2 s (4 s while a macro runs, to avoid stalling it). The ack tells us
+            // right away if the controller fell back to hardware mode (reset, sleep, USB suspend).
+            let every = Duration::from_secs(if machine.busy() { 4 } else { 2 });
+            if lost.is_none() && c.last_keepalive.elapsed() >= every {
+                c.last_keepalive = Instant::now();
+                let ack = c.pad.keepalive();
+                let dropped = match ack {
+                    Ack::Rejected(status) => Some(format!("keepalive rechazado (status {status:#04x})")),
+                    // The keepalive is acked even in hardware mode, so the mode must be read every time.
+                    Ack::Ok(_) => match c.pad.mode() {
+                        Some(2) | None => None,
+                        Some(m) => Some(format!("modo {m}")),
+                    },
+                    _ => None,
+                };
+                match ack {
+                    Ack::NoReply => {
                         c.misses += 1;
                         if c.misses >= 3 {
                             lost = Some("el control dejó de responder".into());
                         }
                     }
+                    _ => c.misses = 0,
+                }
+                if let Some(why) = dropped {
+                    crate::log::event(&format!("el control salió del modo software ({why}); re-sincronizando"));
+                    let [l, r] = c.applied.rumble.unwrap_or([100, 100]);
+                    if c.pad.start_session(l, r) {
+                        apply_settings(
+                            &c.pad,
+                            &c.applied,
+                            &DeviceSettings {
+                                rumble: c.applied.rumble,
+                                ..Default::default()
+                            },
+                        );
+                        machine = Machine::new(&config.profiles[profile], &button_bits(&config));
+                        last_sent = Output::default();
+                        let _ = c.pad.send(&last_sent);
+                        extra = 0;
+                        resyncs += 1;
+                    } else {
+                        lost = Some("no se pudo re-sincronizar".into());
+                    }
+                } else if let Some(color) = c.applied.color {
+                    // Software mode does not keep the light bar color on its own; refresh it.
+                    let _ = c.pad.set_color(color);
                 }
             }
         }
@@ -463,6 +490,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             && let Some(c) = conn.take()
         {
             crate::log::event(&format!("reconectando: {reason}"));
+            reconnects += 1;
             c.close(false);
             error = Some(format!("Reconectando: {reason}"));
             machine = Machine::new(&config.profiles[profile], &button_bits(&config));
