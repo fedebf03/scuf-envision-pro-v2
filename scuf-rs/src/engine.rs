@@ -277,6 +277,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         let want = matches!(link, Link::Connected | Link::Searching);
         if !want {
             if let Some(c) = conn.take() {
+                crate::log::event(&format!("control liberado ({link:?})"));
                 c.close(true);
                 machine = Machine::new(&config.profiles[profile], &button_bits(&config));
                 last_sent = Output::default();
@@ -287,10 +288,17 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             if device::is_present() {
                 match Connection::open(in_tx.clone(), &config.device) {
                     Ok(c) => {
+                        crate::log::event(&format!(
+                            "conectado (firmware {})",
+                            c.info.firmware.as_deref().unwrap_or("?")
+                        ));
                         conn = Some(c);
                         error = None;
                     }
-                    Err(e) => error = Some(format!("No se pudo abrir el control: {e}")),
+                    Err(e) => {
+                        crate::log::event(&format!("no se pudo abrir el control: {e}"));
+                        error = Some(format!("No se pudo abrir el control: {e}"));
+                    }
                 }
             }
         }
@@ -382,6 +390,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     if let Some(c) = conn.take() {
                         c.close(false);
                     }
+                    crate::log::event(&format!("se perdió el control: {e}"));
                     error = Some(format!("Se perdió el control: {e}"));
                     machine = Machine::new(&config.profiles[profile], &button_bits(&config));
                     last_sent = Output::default();
@@ -416,12 +425,13 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             // Health check: the controller silently falls back to hardware mode after a reset, sleep,
             // USB suspend or a missed keepalive, and then stops reporting paddles. Avoid stalling a
             // running macro unless it has been a while.
-            let due = c.last_health.elapsed() >= Duration::from_secs(if machine.busy() { 6 } else { 2 });
+            let due = c.last_health.elapsed() >= Duration::from_secs(if machine.busy() { 4 } else { 1 });
             if lost.is_none() && due {
                 c.last_health = Instant::now();
                 match c.pad.mode() {
                     Some(2) => c.misses = 0,
-                    Some(_) => {
+                    Some(mode) => {
+                        crate::log::event(&format!("el control volvió a modo {mode}; re-sincronizando"));
                         c.misses = 0;
                         let [l, r] = c.applied.rumble.unwrap_or([100, 100]);
                         if c.pad.start_session(l, r).is_ok() {
@@ -452,6 +462,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         if let Some(reason) = lost
             && let Some(c) = conn.take()
         {
+            crate::log::event(&format!("reconectando: {reason}"));
             c.close(false);
             error = Some(format!("Reconectando: {reason}"));
             machine = Machine::new(&config.profiles[profile], &button_bits(&config));

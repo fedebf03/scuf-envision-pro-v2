@@ -4,6 +4,7 @@ mod autostart;
 mod config;
 mod device;
 mod engine;
+mod log;
 mod logo;
 mod machine;
 mod tray;
