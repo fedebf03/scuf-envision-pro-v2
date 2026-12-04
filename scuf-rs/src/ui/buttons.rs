@@ -14,16 +14,46 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
         "Tocá un botón en el dibujo para elegir qué hace. Todo se guarda solo.",
     );
 
+    let sel = app.sel_device.clone();
+    let device = sel.as_deref().map(|s| app.device_name(status, s));
+    let fixed = sel.as_deref().and_then(|s| app.config.controller(s)).and_then(|c| c.profile);
     ui.horizontal(|ui| {
         ui.label(theme::icon(icons::PROFILE, 15.0).color(theme::WEAK));
-        let current = app.config.profiles[app.config.active_profile].name.clone();
+        if let Some(name) = &device {
+            ui.label(RichText::new(format!("Macros de {name}:")).color(theme::WEAK));
+        }
+        let current = app.config.profiles[app.edit_profile()].name.clone();
+        let mut choice = None;
         egui::ComboBox::from_id_salt("profile")
-            .selected_text(current)
+            .selected_text(if sel.is_some() && fixed.is_none() { format!("Automático ({current})") } else { current })
             .show_ui(ui, |ui| {
+                if sel.is_some() && ui.selectable_label(fixed.is_none(), "Automático (perfil general o del juego)").clicked() {
+                    choice = Some(None);
+                }
                 for (i, p) in app.config.profiles.iter().enumerate() {
-                    ui.selectable_value(&mut app.config.active_profile, i, &p.name);
+                    let on = if sel.is_some() { fixed == Some(i) } else { app.config.active_profile == i };
+                    if ui.selectable_label(on, &p.name).clicked() {
+                        choice = Some(Some(i));
+                    }
                 }
             });
+        match (choice, &sel) {
+            (Some(p), Some(s)) => app.config.controller_mut(s).profile = p,
+            (Some(Some(p)), None) => app.config.active_profile = p,
+            _ => {}
+        }
+        if let (Some(s), Some(name)) = (&sel, &device)
+            && ui
+                .button((theme::icon(icons::ADD, 13.0), " Perfil propio"))
+                .on_hover_text("Copia el perfil actual como uno nuevo solo para este control, para que tenga sus propias macros")
+                .clicked()
+        {
+            let mut p = app.config.profiles[app.edit_profile()].clone();
+            p.name = config::unique_name(name, app.config.profiles.iter().map(|p| p.name.as_str()));
+            p.games.clear();
+            app.config.profiles.push(p);
+            app.config.controller_mut(s).profile = Some(app.config.profiles.len() - 1);
+        }
         ui.add_space(18.0);
         ui.label(theme::icon(icons::LAYERS, 15.0).color(theme::WEAK));
         for layer in 0..=3u8 {
@@ -95,7 +125,7 @@ struct Looks<'a> {
 
 impl Looks<'_> {
     fn profile(&self) -> &crate::config::Profile {
-        &self.app.config.profiles[self.app.config.active_profile]
+        &self.app.config.profiles[self.app.edit_profile()]
     }
 
     fn look(&self, name: &str) -> (bool, bool, bool) {
@@ -184,7 +214,7 @@ fn art(app: &App, ui: &mut Ui, status: &Status, width: f32) -> Option<&'static s
 }
 
 fn editor(app: &mut App, ui: &mut Ui, name: &str) {
-    let p = app.config.active_profile;
+    let p = app.edit_profile();
     let layer = app.sel_layer;
     let indices: Vec<usize> = app.config.profiles[p]
         .bindings

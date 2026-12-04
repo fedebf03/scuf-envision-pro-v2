@@ -235,7 +235,7 @@ fn editor(app: &mut App, ui: &mut Ui) {
         ui.separator();
         theme::section_title(ui, "Asignar a un botón");
         ui.horizontal_wrapped(|ui| {
-            let profile = app.config.active_profile;
+            let profile = app.edit_profile();
             ui.label(
                 RichText::new(format!("Perfil «{}», capa base:", app.config.profiles[profile].name)).color(theme::WEAK),
             );

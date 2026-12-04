@@ -44,6 +44,7 @@ pub mod icons {
     pub const POWER: &str = "\u{E7E8}";
     pub const VIBRATE: &str = "\u{E877}";
     pub const SHIELD: &str = "\u{EA18}";
+    pub const MOUSE: &str = "\u{E962}";
     pub const BOLT: &str = "\u{E945}";
     pub const LAYERS: &str = "\u{E81E}";
     pub const SWITCH: &str = "\u{E8AB}";

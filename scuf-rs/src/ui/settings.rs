@@ -66,6 +66,40 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &crate::engine::Status) {
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
+            ui.label(theme::icon(icons::MOUSE, 16.0).color(theme::ACCENT));
+            theme::section_title(ui, "Modo mouse");
+        });
+        ui.label(
+            RichText::new(
+                "Apretá el botón elegido en un control para manejar el puntero de Windows con él: stick izquierdo \
+                 mueve, L2 clic izquierdo, R2 clic derecho, stick derecho scroll. Apretalo de nuevo para volver. \
+                 Ese botón deja de hacer su macro.",
+            )
+            .small()
+            .color(theme::WEAK),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Botón para activarlo");
+            let current = app.config.mouse.button.clone().unwrap_or_else(|| "Desactivado".into());
+            egui::ComboBox::from_id_salt("mouse_button")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.config.mouse.button, None, "Desactivado");
+                    for b in &app.config.buttons {
+                        ui.selectable_value(&mut app.config.mouse.button, Some(b.name.clone()), &b.name);
+                    }
+                });
+        });
+        if app.config.mouse.button.is_some() {
+            ui.add(egui::Slider::new(&mut app.config.mouse.speed, 1..=100).text("velocidad del puntero"));
+        }
+    });
+    ui.add_space(10.0);
+
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
             ui.label(theme::icon(icons::SETTINGS, 16.0).color(theme::ACCENT));
             theme::section_title(ui, "Inicio y bandeja");
         });

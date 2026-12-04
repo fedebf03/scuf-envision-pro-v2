@@ -252,6 +252,16 @@ impl App {
 
     /// Toasts and tray icon follow engine status changes.
     /// Display name of a controller: the user's name for it, or "Control N".
+    /// Profile the editors work on: the selected controller's own profile, else the general one.
+    pub fn edit_profile(&self) -> usize {
+        self.sel_device
+            .as_deref()
+            .and_then(|s| self.config.controller(s))
+            .and_then(|c| c.profile)
+            .filter(|&p| p < self.config.profiles.len())
+            .unwrap_or(self.config.active_profile)
+    }
+
     pub fn device_name(&self, status: &Status, serial: &str) -> String {
         self.config
             .controller(serial)
@@ -340,6 +350,13 @@ impl App {
         let Some(prev) = self.last_status.replace(status.clone()) else {
             return;
         };
+        for d in &status.devices {
+            if prev.devices.iter().any(|p| p.serial == d.serial && p.mouse != d.mouse) {
+                let name = self.device_name(status, &d.serial);
+                let state = if d.mouse { "activado" } else { "desactivado" };
+                self.toast(icons::MOUSE, theme::ACCENT, format!("{name}: modo mouse {state}"));
+            }
+        }
         if prev.link != status.link {
             match &status.link {
                 Link::Protected(g) => self.toast(icons::SHIELD, theme::WARN, format!("En pausa: {g} está abierto")),

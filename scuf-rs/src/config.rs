@@ -382,6 +382,64 @@ pub struct DeviceSettings {
     /// Auto power-off in minutes, 0 = never.
     #[serde(default)]
     pub auto_off_min: Option<u32>,
+    /// Light bar effect (unset = fixed color).
+    #[serde(default)]
+    pub light_mode: Option<LightMode>,
+    /// Second color for the Shift and Reactive effects.
+    #[serde(default)]
+    pub color2: Option<[u8; 3]>,
+    /// Effect speed, 1-100.
+    #[serde(default)]
+    pub light_speed: Option<u8>,
+}
+
+/// Light bar effects, computed by the app (the firmware only takes one color at a time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightMode {
+    #[default]
+    Static,
+    Breathing,
+    Rainbow,
+    /// Fades back and forth between `color` and `color2`.
+    Shift,
+    /// Green → yellow → red with the battery level.
+    Battery,
+    /// `color`, flashing `color2` on every extra button press.
+    Reactive,
+}
+
+pub const LIGHT_MODES: [(LightMode, &str); 6] = [
+    (LightMode::Static, "Fijo"),
+    (LightMode::Breathing, "Respirar"),
+    (LightMode::Rainbow, "Arcoíris"),
+    (LightMode::Shift, "Alternar"),
+    (LightMode::Battery, "Batería"),
+    (LightMode::Reactive, "Reactivo"),
+];
+
+/// "Modo mouse": the left stick moves the Windows pointer, L2/R2 click, the right stick scrolls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MouseConfig {
+    /// Extra button (P1, S1, G3...) that turns it on and off on the controller that pressed it.
+    /// That button stops running its own binding. `None` = mouse mode disabled.
+    #[serde(default)]
+    pub button: Option<String>,
+    /// Pointer speed, 1-100.
+    #[serde(default = "default_mouse_speed")]
+    pub speed: u8,
+}
+
+fn default_mouse_speed() -> u8 {
+    50
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self {
+            button: None,
+            speed: default_mouse_speed(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,6 +624,8 @@ pub struct Config {
     /// Quit the app (instead of only releasing the controllers) when a protected game opens.
     #[serde(default)]
     pub exit_on_protected: bool,
+    #[serde(default)]
+    pub mouse: MouseConfig,
 }
 
 fn yes() -> bool {
@@ -663,6 +723,7 @@ impl Default for Config {
             enabled: true,
             combo_profile_switch: true,
             exit_on_protected: false,
+            mouse: MouseConfig::default(),
         }
     }
 }

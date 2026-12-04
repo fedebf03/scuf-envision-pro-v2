@@ -3,7 +3,7 @@
 
 use super::theme::{self, icons};
 use super::{App, widgets};
-use crate::config::{CURVES, DeviceSettings};
+use crate::config::{CURVES, DeviceSettings, LIGHT_MODES, LightMode};
 use crate::engine::{DeviceInfo, Link, Status};
 use egui::{RichText, Ui};
 
@@ -52,6 +52,24 @@ fn curve_name(v: u32) -> String {
 
 fn pct_slider(ui: &mut Ui, v: &mut u8, label: &str) {
     ui.add(egui::Slider::new(v, 0..=100).suffix(" %").text(label));
+}
+
+/// Color picker plus the quick swatches.
+fn color_row(ui: &mut Ui, color: &mut [u8; 3]) {
+    ui.horizontal(|ui| {
+        ui.color_edit_button_srgb(color);
+        for s in SWATCHES {
+            let c = egui::Color32::from_rgb(s[0], s[1], s[2]);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+            ui.painter().circle_filled(r.center(), 11.0, c);
+            if *color == s {
+                ui.painter().circle_stroke(r.center(), 12.5, egui::Stroke::new(2.0, theme::TEXT));
+            }
+            if resp.clicked() {
+                *color = s;
+            }
+        }
+    });
 }
 
 fn get(info: Option<&DeviceInfo>, prop: u8) -> Option<u32> {
@@ -161,23 +179,42 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                 } else {
                     d.color = None;
                     d.brightness = None;
+                    d.light_mode = None;
+                    d.color2 = None;
+                    d.light_speed = None;
                 }
             }
             if let (Some(color), Some(bright)) = (d.color.as_mut(), d.brightness.as_mut()) {
-                ui.horizontal(|ui| {
-                    ui.color_edit_button_srgb(color);
-                    for s in SWATCHES {
-                        let c = egui::Color32::from_rgb(s[0], s[1], s[2]);
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                        ui.painter().circle_filled(r.center(), 11.0, c);
-                        if *color == s {
-                            ui.painter().circle_stroke(r.center(), 12.5, egui::Stroke::new(2.0, theme::TEXT));
-                        }
-                        if resp.clicked() {
-                            *color = s;
+                let mode = d.light_mode.unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    for (m, label) in LIGHT_MODES {
+                        if widgets::chip(ui, label, mode == m, theme::ACCENT) {
+                            d.light_mode = Some(m);
                         }
                     }
                 });
+                ui.add_space(4.0);
+                let mode = d.light_mode.unwrap_or_default();
+                match mode {
+                    LightMode::Rainbow | LightMode::Battery => {}
+                    LightMode::Shift | LightMode::Reactive => {
+                        color_row(ui, color);
+                        ui.label(
+                            RichText::new(if mode == LightMode::Shift { "y" } else { "destello al apretar una paleta o tecla G" })
+                                .small()
+                                .color(theme::WEAK),
+                        );
+                        color_row(ui, d.color2.get_or_insert([255, 255, 255]));
+                    }
+                    _ => color_row(ui, color),
+                }
+                if !matches!(mode, LightMode::Static | LightMode::Battery) {
+                    let speed = d.light_speed.get_or_insert(50);
+                    ui.add(egui::Slider::new(speed, 1..=100).text("velocidad"));
+                }
+                if mode == LightMode::Battery {
+                    ui.label(RichText::new("Verde con carga completa, amarillo a la mitad y rojo cuando se agota.").small().color(theme::WEAK));
+                }
                 pct_slider(ui, bright, "brillo");
                 ui.label(
                     RichText::new("El color se mantiene mientras el programa está conectado; sin él, el control vuelve a su arcoíris.")

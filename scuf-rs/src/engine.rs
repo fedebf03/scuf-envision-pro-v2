@@ -2,9 +2,11 @@
 //! machine per controller and injects. Releases them (hardware mode) whenever macros are off, a protected
 //! game runs or iCUE is open.
 
-use crate::config::{self, Config, DeviceSettings, Output};
+use crate::config::{self, Config, DeviceSettings, LightMode, Output};
 use crate::device::{self, Ack, Pad};
+use crate::lighting;
 use crate::machine::Machine;
+use crate::mouse::{self, MouseMode};
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +49,8 @@ pub struct DeviceStatus {
     pub wireless: bool,
     /// Pairing id read from the controller (ties its receiver to it).
     pub pairing: Option<String>,
+    /// Mouse mode on (this controller drives the pointer).
+    pub mouse: bool,
     pub profile: usize,
     pub layer: u8,
     pub extra: u16,
@@ -277,6 +281,12 @@ struct Slot {
     combo_profile: Option<usize>,
     /// When S1+S2 started being held, and whether it already fired.
     combo_since: Option<(Instant, bool)>,
+    /// Mouse mode, while on.
+    mouse: Option<MouseMode>,
+    /// Light effect clock, last streamed frame and last extra button press (Reactive).
+    light_start: Instant,
+    last_light: Instant,
+    flash: Option<Instant>,
 }
 
 impl Slot {
@@ -335,11 +345,18 @@ impl Slot {
             keys_down: Vec::new(),
             combo_profile: None,
             combo_since: None,
+            mouse: None,
+            light_start: Instant::now(),
+            last_light: Instant::now(),
+            flash: None,
         })
     }
 
-    fn close(self, release: bool) {
+    fn close(mut self, release: bool) {
         crate::keys::release_all(&self.keys_down);
+        if let Some(m) = self.mouse.as_mut() {
+            m.release();
+        }
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.reader.join();
         if release { self.pad.release() } else { self.pad.forget() }
@@ -354,7 +371,13 @@ impl Slot {
 
     /// Injection, keepalive/health and battery. Returns a reason if the connection must be rebuilt.
     fn service(&mut self, config: &Config) -> Option<String> {
-        let out = self.machine.tick(Instant::now());
+        let mut out = self.machine.tick(Instant::now());
+        if let Some(m) = self.mouse.as_mut() {
+            if m.probing() {
+                out.lt = Some(mouse::PROBE_LT);
+            }
+            m.tick(config.mouse.speed);
+        }
         if out != self.last_sent {
             match self.pad.send(&out) {
                 Ok(()) => self.last_sent = out,
@@ -367,6 +390,13 @@ impl Slot {
             self.keys_down = keys.to_vec();
         }
         self.combo(config);
+        let frame = Duration::from_millis(if self.wireless { 100 } else { 40 });
+        if self.animated() && self.last_light.elapsed() >= frame {
+            self.last_light = Instant::now();
+            if let Some(c) = self.color(config) {
+                self.pad.set_color_fast(c);
+            }
+        }
         if self.last_battery.elapsed() >= Duration::from_secs(60) {
             self.info.battery = self.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
             self.last_battery = Instant::now();
@@ -418,13 +448,56 @@ impl Slot {
         None
     }
 
-    /// Light bar color: the active profile's, else the controller's.
+    /// Light bar color now: the effect applied to the active profile's color, else the controller's.
     fn color(&self, config: &Config) -> Option<[u8; 3]> {
-        config
+        let base = config
             .profiles
             .get(self.profile)
             .and_then(|p| p.color)
-            .or(self.applied.color)
+            .or(self.applied.color);
+        let mode = self.applied.light_mode.unwrap_or_default();
+        if mode == LightMode::Static {
+            return base;
+        }
+        Some(lighting::color_at(
+            mode,
+            base.unwrap_or([34, 211, 238]),
+            self.applied.color2.unwrap_or([255, 255, 255]),
+            self.applied.light_speed.unwrap_or(50),
+            self.light_start.elapsed().as_secs_f32(),
+            self.info.battery,
+            self.flash.map(|f| f.elapsed().as_secs_f32()),
+        ))
+    }
+
+    fn animated(&self) -> bool {
+        lighting::animated(self.applied.light_mode.unwrap_or_default())
+    }
+
+    /// New extra-button state from the controller: mouse mode toggle, Reactive flash, macros.
+    fn input(&mut self, bits: u16, t: Instant, config: &Config) {
+        let toggle = config
+            .mouse
+            .button
+            .as_deref()
+            .and_then(|n| config.buttons.iter().find(|b| b.name == n))
+            .map_or(0, |b| b.bit);
+        if toggle != 0 && bits & toggle != 0 && self.extra & toggle == 0 {
+            match self.mouse.take() {
+                Some(mut m) => m.release(),
+                None => self.mouse = Some(MouseMode::new()),
+            }
+            crate::log::event(&format!(
+                "{}: modo mouse {}",
+                self.serial,
+                if self.mouse.is_some() { "activado" } else { "desactivado" }
+            ));
+        }
+        if bits & !self.extra != 0 {
+            self.flash = Some(t);
+        }
+        self.extra = bits;
+        self.machine.input(bits & !toggle, t);
     }
 
     /// Holding S1+S2 for 800 ms cycles this controller's profile.
@@ -570,6 +643,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                 name: config.controller(&s.serial).map(|c| c.name.clone()).unwrap_or_default(),
                 wireless: s.wireless,
                 pairing: s.pairing.clone(),
+                mouse: s.mouse.is_some(),
                 profile: s.profile,
                 layer: s.machine.layer(),
                 extra: s.extra,
@@ -597,7 +671,14 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         }
 
         let busy = slots.iter().any(|s| s.machine.busy());
-        let timeout = Duration::from_millis(if busy { 1 } else { 100 });
+        let mouse = slots.iter().any(|s| s.mouse.is_some());
+        let animated = slots.iter().any(|s| s.animated());
+        let timeout = Duration::from_millis(match (busy, mouse, animated) {
+            (true, ..) => 1,
+            (_, true, _) => 5,
+            (.., true) => 20,
+            _ => 100,
+        });
         select! {
             recv(rx) -> cmd => match cmd {
                 Ok(Cmd::Config(c)) => {
@@ -637,8 +718,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             recv(in_rx) -> input => match input {
                 Ok(Input::Bits(key, bits, t)) => {
                     if let Some(s) = slots.iter_mut().find(|s| s.serial == key) {
-                        s.extra = bits;
-                        s.machine.input(bits, t);
+                        s.input(bits, t, &config);
                     }
                 }
                 Ok(Input::Lost(key, e)) => {

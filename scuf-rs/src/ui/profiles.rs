@@ -218,6 +218,14 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                     if app.config.active_profile >= sel && app.config.active_profile > 0 {
                         app.config.active_profile -= 1;
                     }
+                    // Controllers on the deleted profile go back to automatic; later ones shift down.
+                    for c in &mut app.config.controllers {
+                        c.profile = match c.profile {
+                            Some(p) if p == sel => None,
+                            Some(p) if p > sel => Some(p - 1),
+                            other => other,
+                        };
+                    }
                     app.sel_profile = sel.saturating_sub(1);
                 }
             });

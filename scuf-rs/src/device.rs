@@ -252,6 +252,15 @@ fn open_ctl(serial: &str) -> io::Result<(Handle, String)> {
     ))
 }
 
+/// `02 08 06 00 1b 00 00 00` + 9×R 9×G 9×B: write of the RGB file on handle 0.
+fn color_frame(rgb: [u8; 3]) -> Vec<u8> {
+    let mut b = vec![0x02, 0x08, 0x06, 0x00, 0x1b, 0x00, 0x00, 0x00];
+    for c in rgb {
+        b.extend(std::iter::repeat_n(c, 9));
+    }
+    b
+}
+
 fn write(h: &Handle, data: &[u8]) -> io::Result<()> {
     let mut n = 0u32;
     if unsafe { WriteFile(h.0, data.as_ptr(), data.len() as u32, &mut n, null_mut()) } == 0 {
@@ -434,16 +443,19 @@ impl Pad {
     /// The frame is a write to file handle 0, which must hold the RealTimeRgbLightings file
     /// (FileId 1); if the write is not acked, (re)open it like iCUE does and retry.
     pub fn set_color(&self, rgb: [u8; 3]) -> Ack {
-        let mut b = vec![0x02, 0x08, 0x06, 0x00, 0x1b, 0x00, 0x00, 0x00];
-        for c in rgb {
-            b.extend(std::iter::repeat_n(c, 9));
-        }
+        let b = color_frame(rgb);
         if let ack @ Ack::Ok(_) = self.request(&b) {
             return ack;
         }
         let _ = self.request(&[0x02, 0x08, 0x05, 0x01, 0x00]);
         let _ = self.request(&[0x02, 0x08, 0x0d, 0x00, 0x01]);
         self.request(&b)
+    }
+
+    /// Color frame without waiting for the ack, for effects streamed many times a second (an ack
+    /// through the receiver takes ~80 ms). Needs the RGB file already open by `set_color`.
+    pub fn set_color_fast(&self, rgb: [u8; 3]) {
+        let _ = self.command(&color_frame(rgb));
     }
 
     fn command(&self, bytes: &[u8]) -> io::Result<()> {
