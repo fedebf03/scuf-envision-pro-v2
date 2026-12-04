@@ -342,6 +342,9 @@ impl Pad {
             ctl_path,
             released: false,
         };
+        // The driver keeps the last injection (buttons and axis locks) after a lost connection or a
+        // killed app; start from a clean state so nothing stays stuck.
+        pad.clear_injection();
         // Like iCUE/ZeroCue: confirm the controller accepted software mode, retrying a few times.
         let mut ok = false;
         for _ in 0..3 {
@@ -529,9 +532,18 @@ impl Pad {
         // Drop does the work.
     }
 
-    /// The controller is gone: do not try to talk to it on drop.
+    /// The connection failed: skip the hardware-mode command, but still try to clear the injection in
+    /// case the controller is actually there (errors are ignored if it is gone).
     pub fn forget(mut self) {
+        self.clear_injection();
         self.released = true;
+    }
+
+    /// No injected buttons and no axis locks (the driver passes the physical sticks/triggers through).
+    fn clear_injection(&mut self) {
+        let _ = self.ctl_write(&[0u8; 12]);
+        let _ = self.ctl_write(&[0u8; 20]);
+        self.analog_flags = [0; 6];
     }
 }
 
@@ -540,9 +552,7 @@ impl Drop for Pad {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
-            let analog_off = [0u8; 12];
-            let _ = self.ctl_write(&analog_off);
-            let _ = self.ctl_write(&[0u8; 20]);
+            self.clear_injection();
             let _ = self.command(HARDWARE_MODE);
         }
     }

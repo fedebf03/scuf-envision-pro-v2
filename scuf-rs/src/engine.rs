@@ -290,15 +290,19 @@ struct Slot {
 }
 
 impl Slot {
-    fn open(dev: &device::Found, input: Sender<Input>, config: &Config) -> std::io::Result<Slot> {
+    /// `taken`: identities of the controllers already connected.
+    fn open(dev: &device::Found, taken: &[Arc<str>], input: Sender<Input>, config: &Config) -> std::io::Result<Slot> {
         let (pad, reader) = Pad::open(dev)?;
         let pairing = pad.pairing_id();
-        // Through a receiver, use the controller's own serial if it was ever connected by cable.
+        // Through a receiver, use the controller's own serial if it was ever connected by cable. Never
+        // an identity another connected controller already has: its paddles would drive that one.
         let identity = pairing
             .as_deref()
             .filter(|_| dev.wireless)
             .and_then(|p| config.controllers.iter().find(|c| c.pairing.as_deref() == Some(p)))
-            .map_or(dev.serial.as_str(), |c| c.serial.as_str());
+            .map(|c| c.serial.as_str())
+            .filter(|id| !taken.iter().any(|t| **t == **id))
+            .unwrap_or(dev.serial.as_str());
         let settings = config.settings_for(identity).clone();
         // Pad::open already set rumble to 100/100.
         apply_settings(
@@ -590,7 +594,8 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                 if slots.iter().any(|s| *s.usb == dev.serial) || failed.iter().any(|(f, _)| *f == dev.serial) {
                     continue;
                 }
-                match Slot::open(&dev, in_tx.clone(), &config) {
+                let taken: Vec<Arc<str>> = slots.iter().map(|s| s.serial.clone()).collect();
+                match Slot::open(&dev, &taken, in_tx.clone(), &config) {
                     Ok(s) => {
                         crate::log::event(&format!(
                             "{}: conectado{} (firmware {}, {})",
