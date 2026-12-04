@@ -7,6 +7,9 @@ use crate::engine::Status;
 use egui::{RichText, Ui};
 use std::sync::atomic::Ordering;
 
+/// Content width from which the photo and the editor go side by side.
+const SIDE_BY_SIDE: f32 = 1000.0;
+
 pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
     theme::page_header(
         ui,
@@ -81,14 +84,40 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
         app.sel_button = 0;
     }
     let mut clicked = None;
-    if let Some(tex) = app.photo.clone() {
-        // Real photo across the full width, editor below.
+    let name = names[app.sel_button].clone();
+    if let Some(tex) = app.photo.clone()
+        && ui.available_width() >= SIDE_BY_SIDE
+    {
+        // Photo on the left, editor on the right with its own scroll: the photo stays in view and the
+        // page itself does not scroll.
+        let avail = ui.available_width();
+        let photo_w = avail * 0.58;
+        let visible = (ui.clip_rect().bottom() - ui.cursor().top() - 4.0).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(photo_w);
+                theme::card().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    let w = ui.available_width();
+                    clicked = photo_art(app, ui, status, &tex, w);
+                });
+            });
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("button_editor")
+                    .max_height(visible)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| editor(app, ui, &name));
+            });
+        });
+    } else if let Some(tex) = app.photo.clone() {
+        // Narrow window: photo across the full width, editor below.
         theme::card().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             let w = ui.available_width();
             clicked = photo_art(app, ui, status, &tex, w);
         });
         ui.add_space(14.0);
-        let name = names[app.sel_button].clone();
         editor(app, ui, &name);
     } else {
         let avail = ui.available_width();
@@ -105,7 +134,6 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             ui.add_space(18.0);
             ui.vertical(|ui| {
                 ui.set_width(editor_w);
-                let name = names[app.sel_button].clone();
                 editor(app, ui, &name);
             });
         });
@@ -163,7 +191,8 @@ impl Looks<'_> {
 fn photo_art(app: &App, ui: &mut Ui, status: &Status, tex: &egui::TextureHandle, width: f32) -> Option<&'static str> {
     let looks = Looks { app, status };
     let (rect, at) = photo::draw(ui, tex, width);
-    let r = (width * 0.016).max(13.0);
+    // Smaller markers on a smaller photo so P1/P2 and P3/P4 never overlap.
+    let r = (width * 0.016).clamp(11.0, 18.0);
     let mut clicked = None;
     for (name, pos) in photo::BACK.iter().chain(photo::GKEYS.iter()) {
         let (pressed, selected, assigned) = looks.look(name);

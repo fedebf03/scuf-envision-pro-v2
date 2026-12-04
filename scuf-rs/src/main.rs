@@ -18,8 +18,24 @@ mod xinput;
 
 pub const APP_NAME: &str = "SCUF ENVISION PRO v2";
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, RECT};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+
+/// Initial window: 90 % of the screen's work area (enough for the Buttons page photo and editor side
+/// by side), centered, never smaller than the minimum layout. Read before eframe makes the process
+/// DPI-aware, so the values are already in logical points like egui's.
+fn initial_window() -> ([f32; 2], Option<[f32; 2]>) {
+    let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut _, 0) } != 0;
+    let (w, h) = ((wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32);
+    if !ok || w < 1180.0 || h < 760.0 {
+        return ([1180.0, 760.0], None);
+    }
+    let size = [(w * 0.9).min(1600.0), (h * 0.9).min(980.0)];
+    let pos = [wa.left as f32 + (w - size[0]) / 2.0, wa.top as f32 + (h - size[1]) / 2.0];
+    (size, Some(pos))
+}
 
 fn main() -> eframe::Result {
     // --stress N: forced-drop robustness test without UI; result in eventos.log.
@@ -53,14 +69,19 @@ fn main() -> eframe::Result {
         width: 64,
         height: 64,
     };
+    let (size, pos) = initial_window();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size(size)
+        .with_min_inner_size([960.0, 600.0])
+        .with_decorations(false)
+        .with_icon(icon)
+        .with_visible(!minimized);
+    if let Some(p) = pos {
+        viewport = viewport.with_position(p);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_decorations(false)
-            .with_icon(icon)
-            .with_visible(!minimized),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
