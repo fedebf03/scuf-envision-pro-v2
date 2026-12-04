@@ -294,6 +294,8 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                 }
             }
             if let (Some(curves), Some(dz)) = (d.stick_curve.as_mut(), d.stick_deadzone.as_mut()) {
+                let pad = live_pad(ui);
+                let axes = |lx: i16, ly: i16| (lx as f32 / 32767.0, ly as f32 / 32767.0);
                 for (i, side) in ["Stick izquierdo", "Stick derecho"].iter().enumerate() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(*side).strong());
@@ -304,9 +306,17 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                             }
                         }
                     });
-                    pct_slider(ui, &mut dz[i][0], "zona muerta interior");
-                    pct_slider(ui, &mut dz[i][1], "zona muerta exterior");
+                    ui.horizontal_top(|ui| {
+                        let pos = pad.as_ref().map(|p| if i == 0 { axes(p.lx, p.ly) } else { axes(p.rx, p.ry) });
+                        stick_viz(ui, dz[i][0], dz[i][1], pos);
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Zona muerta").small().color(theme::WEAK));
+                            fitted_sliders(ui, &mut dz[i], ["interior", "exterior"]);
+                        });
+                    });
                 }
+                live_caption(ui, pad.is_some());
                 ui.add_space(4.0);
                 if theme::icon_button(ui, icons::SYNC, "Valores de fábrica").clicked() {
                     *curves = [FACTORY_CURVE; 2];
@@ -346,12 +356,15 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                 });
             }
             if let Some(dz) = d.trigger_deadzone.as_mut() {
+                let pad = live_pad(ui);
                 for (i, side) in ["Gatillo izquierdo (LT)", "Gatillo derecho (RT)"].iter().enumerate() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(*side).strong());
-                    pct_slider(ui, &mut dz[i][0], "zona muerta inicial");
-                    pct_slider(ui, &mut dz[i][1], "zona muerta final");
+                    let v = pad.as_ref().map(|p| (if i == 0 { p.lt } else { p.rt }) as f32 / 255.0);
+                    trigger_viz(ui, dz[i][0], dz[i][1], v);
+                    fitted_sliders(ui, &mut dz[i], ["zona muerta inicial", "zona muerta final"]);
                 }
+                live_caption(ui, pad.is_some());
                 if theme::icon_button(ui, icons::SYNC, "Valores de fábrica").clicked() {
                     *dz = [FACTORY_TRIGGER_DZ; 2];
                 }
@@ -361,6 +374,87 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             }
         });
     });
+}
+
+/// Live sticks and triggers for the deadzone diagrams, as the game receives them (after the
+/// controller's own deadzones). Only with a single controller on XInput, so the dot is never another
+/// controller's; asks for ~30 fps repaints instead of redrawing every frame.
+fn live_pad(ui: &Ui) -> Option<crate::xinput::PadState> {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    crate::xinput::read_single()
+}
+
+/// The two deadzone sliders of a stick or trigger, sized to the space left so the row never overflows
+/// the half-width card.
+fn fitted_sliders(ui: &mut Ui, dz: &mut [u8; 2], labels: [&str; 2]) {
+    let label_w = if labels[0].len() > 10 { 150.0 } else { 70.0 };
+    ui.spacing_mut().slider_width = (ui.available_width() - 70.0 - label_w).clamp(60.0, 220.0);
+    for (v, label) in dz.iter_mut().zip(labels) {
+        pct_slider(ui, v, label);
+    }
+}
+
+/// Caption under the diagrams: what the dot means, or why it is missing.
+fn live_caption(ui: &mut Ui, pad: bool) {
+    let text = if pad {
+        "Rojo: zona muerta (no llega al juego). Verde: zona activa. El punto es lo que recibe el juego, en vivo."
+    } else {
+        "Rojo: zona muerta (no llega al juego). Verde: zona activa. Para ver el stick en vivo, dejá conectado solo este control."
+    };
+    ui.label(RichText::new(text).small().color(theme::WEAK));
+}
+
+/// Draws a stick as a circle: red inner disc = inner deadzone, the ring outside the green circle =
+/// outer deadzone (saturation), and a live dot. `inner`/`outer` are percentages; `pos` is -1..1 (y up).
+fn stick_viz(ui: &mut Ui, inner: u8, outer: u8, pos: Option<(f32, f32)>) {
+    use egui::{Sense, Stroke, vec2};
+    let d = 118.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(d, d), Sense::hover());
+    let p = ui.painter_at(rect);
+    let c = rect.center();
+    let r = d / 2.0 - 4.0;
+    let ri = r * (inner.min(100) as f32 / 100.0);
+    let ro = (r * (1.0 - outer.min(100) as f32 / 100.0)).max(ri);
+    // Outer band (saturation, red), active zone (green), dead center (red), outline.
+    p.circle_filled(c, r, theme::BAD.gamma_multiply(0.35));
+    p.circle_filled(c, ro, theme::PANEL);
+    p.circle_filled(c, ro, theme::OK.gamma_multiply(0.16));
+    p.circle_filled(c, ri, theme::BAD.gamma_multiply(0.55));
+    // Edges of both zones, so they read even at small percentages.
+    p.circle_stroke(c, ri, Stroke::new(1.5, theme::BAD));
+    p.circle_stroke(c, ro, Stroke::new(1.5, theme::OK.gamma_multiply(0.8)));
+    p.circle_stroke(c, r, Stroke::new(1.5, theme::BORDER));
+    for a in [vec2(r, 0.0), vec2(0.0, r)] {
+        p.line_segment([c - a, c + a], Stroke::new(1.0, theme::BORDER.gamma_multiply(0.6)));
+    }
+    if let Some((x, y)) = pos {
+        let mag = (x * x + y * y).sqrt().min(1.0);
+        let dot = c + vec2(x.clamp(-1.0, 1.0) * r, -y.clamp(-1.0, 1.0) * r);
+        let col = if mag <= inner as f32 / 100.0 { theme::WEAK } else { theme::ACCENT };
+        p.line_segment([c, dot], Stroke::new(1.5, col.gamma_multiply(0.5)));
+        p.circle_filled(dot, 3.5, col);
+        p.circle_stroke(dot, 3.5, Stroke::new(1.0, theme::BG));
+    }
+}
+
+/// Draws a trigger as a bar: red start band, red end band, green active middle, and a live fill.
+fn trigger_viz(ui: &mut Ui, start: u8, end: u8, value: Option<f32>) {
+    use egui::{Sense, Stroke, vec2};
+    let (w, h) = (ui.available_width().min(240.0), 16.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let p = ui.painter_at(rect);
+    let x = |f: f32| rect.left() + rect.width() * f;
+    let band = |a: f32, b: f32, col| {
+        p.rect_filled(egui::Rect::from_x_y_ranges(x(a)..=x(b), rect.y_range()), 3.0, col);
+    };
+    band(0.0, 1.0, theme::OK.gamma_multiply(0.30));
+    band(0.0, start.min(100) as f32 / 100.0, theme::BAD.gamma_multiply(0.45));
+    band(1.0 - end.min(100) as f32 / 100.0, 1.0, theme::BAD.gamma_multiply(0.45));
+    if let Some(v) = value {
+        let vx = x(v.clamp(0.0, 1.0));
+        p.line_segment([egui::pos2(vx, rect.top()), egui::pos2(vx, rect.bottom())], Stroke::new(2.5, theme::ACCENT));
+    }
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
 }
 
 /// (measurement in progress: start + max |value| per axis, last suggestion).

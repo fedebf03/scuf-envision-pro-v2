@@ -18,8 +18,18 @@ pub struct PadState {
 }
 
 pub fn read() -> Option<PadState> {
+    read_slot(0)
+}
+
+/// The pad state only when exactly one controller is on XInput, so it cannot belong to another one.
+pub fn read_single() -> Option<PadState> {
+    let pads: Vec<PadState> = (0..4).filter_map(read_slot).collect();
+    (pads.len() == 1).then(|| pads[0])
+}
+
+fn read_slot(index: u32) -> Option<PadState> {
     let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
-    if unsafe { XInputGetState(0, &mut s) } != 0 {
+    if unsafe { XInputGetState(index, &mut s) } != 0 {
         return None;
     }
     let g = s.Gamepad;
