@@ -38,6 +38,8 @@ pub struct Machine {
     /// One-shot macros started from the UI ("Probar en el control").
     tests: Vec<(Vec<Step>, Active)>,
     bits_now: u16,
+    /// Virtual keys held by Key actions after the last tick.
+    keys: Vec<u16>,
 }
 
 fn bit_index(bit: u16) -> usize {
@@ -53,6 +55,7 @@ impl Machine {
             active: Vec::new(),
             tests: Vec::new(),
             bits_now: 0,
+            keys: Vec::new(),
         }
     }
 
@@ -256,6 +259,11 @@ impl Machine {
         }
     }
 
+    /// PC keys (virtual-key codes) that should be down right now.
+    pub fn keys(&self) -> &[u16] {
+        &self.keys
+    }
+
     /// True while something time-based is running (the engine should tick at ~1 kHz).
     pub fn busy(&self) -> bool {
         let timed = self.active.iter().any(|a| {
@@ -274,6 +282,7 @@ impl Machine {
     /// Computes the pad output at `now`, retiring finished actions.
     pub fn tick(&mut self, now: Instant) -> Output {
         self.timers(now);
+        self.keys.clear();
         let mut out = Output::default();
         let mut keep = Vec::with_capacity(self.active.len());
         for mut a in std::mem::take(&mut self.active) {
@@ -291,6 +300,17 @@ impl Machine {
                     alive.then(|| if on { *out } else { Output::default() })
                 }
                 Action::Toggle { out } => Some(*out),
+                Action::Key { vk, ctrl, shift, alt } => {
+                    let alive = if a.held { !a.released } else { elapsed < PULSE };
+                    if alive {
+                        for (on, k) in [(*ctrl, 0x11), (*shift, 0x10), (*alt, 0x12), (true, *vk)] {
+                            if on && !self.keys.contains(&k) {
+                                self.keys.push(k);
+                            }
+                        }
+                    }
+                    alive.then(Output::default)
+                }
                 Action::Shift { .. } => (!(a.held && a.released)).then(Output::default),
                 Action::Macro {
                     steps,
@@ -427,6 +447,7 @@ mod tests {
 
     fn machine(bindings: Vec<Binding>) -> Machine {
         let profile = Profile {
+            color: None,
             name: "t".into(),
             games: vec![],
             bindings,
@@ -530,6 +551,26 @@ mod tests {
         assert_eq!(m.tick(ms(t0, 10)).buttons, A);
         assert_eq!(m.tick(ms(t0, 40)).buttons, 0);
         assert!(!m.busy());
+    }
+
+    #[test]
+    fn key_action_holds_keys_with_modifiers() {
+        let mut m = machine(vec![bind(
+            Trigger::Press,
+            Action::Key {
+                vk: 0x41,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+        )]);
+        let t0 = Instant::now();
+        m.input(P1, t0);
+        m.tick(ms(t0, 5));
+        assert_eq!(m.keys(), &[0x11, 0x41]);
+        m.input(0, ms(t0, 50));
+        m.tick(ms(t0, 51));
+        assert!(m.keys().is_empty());
     }
 
     #[test]

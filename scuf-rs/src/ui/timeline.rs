@@ -52,7 +52,7 @@ fn short_label(step: &Step) -> String {
 /// Returns true if steps changed. `editable` is false while recording.
 pub fn show(
     ui: &mut Ui,
-    steps: &mut Vec<Step>,
+    steps: &mut [Step],
     selected: &mut Option<usize>,
     state: &mut TimelineState,
     playhead: Option<u32>,

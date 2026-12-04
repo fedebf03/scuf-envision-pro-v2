@@ -142,6 +142,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
         });
         ui.add_space(12.0);
     }
+    let app_drift = (&mut app.drift, &mut app.drift_result);
     let d: &mut DeviceSettings = match &serial {
         Some(s) => &mut app.config.controller_mut(s).settings,
         None => &mut app.config.device,
@@ -267,6 +268,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                     *curves = [FACTORY_CURVE; 2];
                     *dz = [FACTORY_STICK_DZ; 2];
                 }
+                drift_test(app_drift, ui, dz);
                 ui.label(
                     RichText::new("SCUF recomienda no bajar la zona muerta interior de 2 % para evitar drift.")
                         .small()
@@ -315,4 +317,44 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             }
         });
     });
+}
+
+/// (measurement in progress: start + max |value| per axis, last suggestion).
+type DriftState<'a> = (&'a mut Option<(std::time::Instant, [i32; 4])>, &'a mut Option<[u8; 2]>);
+
+/// Samples the sticks at rest for 3 s and suggests the inner deadzone (max deviation + 1 %).
+fn drift_test(state: DriftState, ui: &mut Ui, dz: &mut [[u8; 2]; 2]) {
+    let (drift, result) = state;
+    ui.horizontal(|ui| {
+        if let Some((start, max)) = drift.as_mut() {
+            ui.ctx().request_repaint();
+            if let Some(s) = crate::xinput::read() {
+                for (m, v) in max.iter_mut().zip([s.lx, s.ly, s.rx, s.ry]) {
+                    *m = (*m).max((v as i32).abs());
+                }
+            }
+            let left = 3.0 - start.elapsed().as_secs_f32();
+            ui.label(RichText::new(format!("Midiendo… no toques los sticks ({left:.1} s)")).color(theme::WARN));
+            if left <= 0.0 {
+                let pct = |a: i32, b: i32| ((a.max(b) as f32 / 327.67).ceil() as u8 + 1).min(30);
+                *result = Some([pct(max[0], max[1]), pct(max[2], max[3])]);
+                *drift = None;
+            }
+        } else if theme::icon_button(ui, icons::CLOCK, "Medir drift (3 s sin tocar)").clicked() {
+            *drift = Some((std::time::Instant::now(), [0; 4]));
+            *result = None;
+        }
+    });
+    if let Some([l, r]) = *result {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Sugerencia de zona muerta interior: izquierdo {l} %, derecho {r} %"
+            ));
+            if ui.button("Aplicar").clicked() {
+                dz[0][0] = l;
+                dz[1][0] = r;
+                *result = None;
+            }
+        });
+    }
 }

@@ -186,6 +186,9 @@ fn editor(app: &mut App, ui: &mut Ui) {
                 {
                     delete = true;
                 }
+                if delete && !super::profiles::confirmed(app, format!("macro-{i}")) {
+                    delete = false;
+                }
                 if ui
                     .button(theme::icon(icons::SAVE, 14.0))
                     .on_hover_text("Exportar esta macro")

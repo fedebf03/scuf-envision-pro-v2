@@ -14,6 +14,9 @@ Guía para dejar el programa funcionando en una PC nueva, con un SCUF Envision P
 
 ## 2. Copiar el programa
 
+**Opción rápida:** copiar `SCUF ENVISION PRO v2.exe` e `instalar.ps1` a la PC nueva, en la misma carpeta, y ejecutar `instalar.ps1` (clic derecho → *Ejecutar con PowerShell*). Instala el programa en `%LOCALAPPDATA%\Programs`, crea los accesos directos y desactiva la suspensión selectiva de USB. Si no, a mano:
+
+
 1. Copiar `SCUF ENVISION PRO v2.exe` a una carpeta, por ejemplo `C:\SCUF`.
 2. Crear un acceso directo en el escritorio (clic derecho → Enviar a → Escritorio). Desde PowerShell:
 
@@ -56,7 +59,7 @@ para cada entrada del control (*Dispositivo compuesto USB* y *Dispositivo de ent
 
 ## 5. Llevar la configuración de una PC a otra
 
-Toda la configuración vive en `%APPDATA%\ScufMacros\config.json`: perfiles, asignaciones, biblioteca de macros, ajustes del control y juegos protegidos. Hay dos formas de pasarla:
+Toda la configuración vive en `%APPDATA%\ScufMacros\config.json` (con copias diarias de los últimos 7 días en `backups\`): perfiles, asignaciones, biblioteca de macros, ajustes del control y juegos protegidos. Hay dos formas de pasarla:
 
 - **Todo junto:** copiar `config.json` a la misma ruta en la PC nueva, con el programa cerrado.
 - **Por partes:**
@@ -69,6 +72,8 @@ Toda la configuración vive en `%APPDATA%\ScufMacros\config.json`: perfiles, asi
 |---|---|
 | *Buscando control…* | Cable conectado, drivers de SCUF instalados (paso 1), iCUE cerrado |
 | *iCUE abierto* | Cerrar iCUE desde la bandeja → *Quit* |
+| Varios controles | Cada uno aparece en *Controles* (menú lateral); nombre, perfil y ajustes se guardan por control en la página *Control* |
+| Receptor inalámbrico | Soportado de forma experimental; si falla, *Ajustes → Copiar diagnóstico* |
 | Aparece *"Control re-sincronizado"* seguido | Revisar el paso 3 y mirar `%APPDATA%\ScufMacros\eventos.log` (anota cada caída, re-sincronización y reconexión con la hora) |
 | Las paletas no hacen nada después de cerrar el programa a la fuerza | Reconectar el cable, o abrir el programa y salir desde la bandeja (vuelve el control a modo hardware) |
 | No vibra | Abrir y cerrar el programa una vez; la vibración se habilita al conectar |

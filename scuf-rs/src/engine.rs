@@ -263,6 +263,12 @@ struct Slot {
     /// Consecutive keepalives without a reply.
     misses: u8,
     resyncs: u32,
+    /// PC keys currently held by this controller's Key actions.
+    keys_down: Vec<u16>,
+    /// Profile chosen with the S1+S2 combo (until the app restarts).
+    combo_profile: Option<usize>,
+    /// When S1+S2 started being held, and whether it already fired.
+    combo_since: Option<(Instant, bool)>,
 }
 
 impl Slot {
@@ -292,7 +298,7 @@ impl Slot {
                 let _ = input.send(Input::Lost(key, e.to_string()));
             }
         })?;
-        let profile = profile_for(config, &dev.serial, None);
+        let profile = profile_for(config, &dev.serial, None, None);
         Ok(Slot {
             serial,
             wireless: dev.wireless,
@@ -309,10 +315,14 @@ impl Slot {
             last_battery: Instant::now(),
             misses: 0,
             resyncs: 0,
+            keys_down: Vec::new(),
+            combo_profile: None,
+            combo_since: None,
         })
     }
 
     fn close(self, release: bool) {
+        crate::keys::release_all(&self.keys_down);
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.reader.join();
         if release { self.pad.release() } else { self.pad.forget() }
@@ -334,6 +344,12 @@ impl Slot {
                 Err(e) => return Some(format!("falló la inyección ({e})")),
             }
         }
+        let keys = self.machine.keys();
+        if keys != self.keys_down.as_slice() {
+            crate::keys::sync(&self.keys_down, keys);
+            self.keys_down = keys.to_vec();
+        }
+        self.combo(config);
         if self.last_battery.elapsed() >= Duration::from_secs(60) {
             self.info.battery = self.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
             self.last_battery = Instant::now();
@@ -378,17 +394,56 @@ impl Slot {
             );
             self.reset_machine(config);
             self.resyncs += 1;
-        } else if let Some(color) = self.applied.color {
+        } else if let Some(color) = self.color(config) {
             // Software mode does not keep the light bar color on its own; refresh it.
             let _ = self.pad.set_color(color);
         }
         None
     }
+
+    /// Light bar color: the active profile's, else the controller's.
+    fn color(&self, config: &Config) -> Option<[u8; 3]> {
+        config
+            .profiles
+            .get(self.profile)
+            .and_then(|p| p.color)
+            .or(self.applied.color)
+    }
+
+    /// Holding S1+S2 for 800 ms cycles this controller's profile.
+    fn combo(&mut self, config: &Config) {
+        let bit = |n: &str| config.buttons.iter().find(|b| b.name == n).map_or(0, |b| b.bit);
+        let combo = bit("S1") | bit("S2");
+        if !config.combo_profile_switch || combo == 0 || self.extra & combo != combo {
+            self.combo_since = None;
+            return;
+        }
+        let (since, fired) = *self.combo_since.get_or_insert((Instant::now(), false));
+        if fired || since.elapsed() < Duration::from_millis(800) {
+            return;
+        }
+        self.combo_since = Some((since, true));
+        let next = (self.profile + 1) % config.profiles.len();
+        self.combo_profile = Some(next);
+        crate::log::event(&format!(
+            "{}: perfil cambiado con S1+S2 a {}",
+            self.serial, config.profiles[next].name
+        ));
+    }
+
+    /// Sets the profile, resetting the macros and applying the profile's color.
+    fn set_profile(&mut self, p: usize, config: &Config) {
+        self.profile = p;
+        self.machine.set_profile(&config.profiles[p]);
+        if let Some(c) = self.color(config) {
+            let _ = self.pad.set_color(c);
+        }
+    }
 }
 
 /// Profile for a controller: its own fixed choice, else the game in focus, else the default.
-fn profile_for(config: &Config, serial: &str, foreground: Option<&str>) -> usize {
-    let fixed = config.controller(serial).and_then(|c| c.profile);
+fn profile_for(config: &Config, serial: &str, foreground: Option<&str>, combo: Option<usize>) -> usize {
+    let fixed = combo.or(config.controller(serial).and_then(|c| c.profile));
     let auto = config
         .auto_switch
         .then(|| {
@@ -477,10 +532,9 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
         }
 
         for s in slots.iter_mut() {
-            let p = profile_for(&config, &s.serial, foreground.as_deref());
+            let p = profile_for(&config, &s.serial, foreground.as_deref(), s.combo_profile);
             if p != s.profile {
-                s.profile = p;
-                s.machine.set_profile(&config.profiles[p]);
+                s.set_profile(p, &config);
             }
         }
 
@@ -531,6 +585,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                         config.profiles = Config::default().profiles;
                     }
                     for s in slots.iter_mut() {
+                        s.combo_profile = s.combo_profile.filter(|p| *p < config.profiles.len());
                         s.profile = s.profile.min(config.profiles.len() - 1);
                         s.machine = Machine::new(&config.profiles[s.profile], &button_bits(&config));
                         s.machine.input(s.extra, Instant::now());

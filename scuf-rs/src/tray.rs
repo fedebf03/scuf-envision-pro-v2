@@ -27,13 +27,21 @@ impl TrayState {
         }
     }
 
-    fn tooltip(self) -> String {
+    fn tooltip(self, extra: &str) -> String {
         let detail = match self {
             TrayState::Active => "macros activas",
             TrayState::Idle => "en pausa",
             TrayState::Problem => "iCUE abierto",
         };
-        format!("{} · {detail}", crate::APP_NAME)
+        format!(
+            "{} · {detail}{}",
+            crate::APP_NAME,
+            if extra.is_empty() {
+                String::new()
+            } else {
+                format!("\n{extra}")
+            }
+        )
     }
 }
 
@@ -41,6 +49,7 @@ pub struct Tray {
     icon: TrayIcon,
     enabled_item: CheckMenuItem,
     state: TrayState,
+    detail: String,
     pub rx: Receiver<TrayMsg>,
 }
 
@@ -59,7 +68,7 @@ impl Tray {
             .map_err(|e| e.to_string())?;
         let state = TrayState::Idle;
         let mut builder = TrayIconBuilder::new()
-            .with_tooltip(state.tooltip())
+            .with_tooltip(state.tooltip(""))
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false);
         if let Some(icon) = icon_for(state) {
@@ -99,6 +108,7 @@ impl Tray {
             icon,
             enabled_item,
             state,
+            detail: String::new(),
             rx,
         })
     }
@@ -107,12 +117,16 @@ impl Tray {
         self.enabled_item.set_checked(enabled);
     }
 
-    pub fn set_state(&mut self, state: TrayState) {
-        if state == self.state {
+    /// Icon color by state; `detail` (e.g. battery per controller) goes on a second tooltip line.
+    pub fn set_state(&mut self, state: TrayState, detail: String) {
+        if state == self.state && detail == self.detail {
             return;
         }
+        if state != self.state {
+            let _ = self.icon.set_icon(icon_for(state));
+        }
         self.state = state;
-        let _ = self.icon.set_icon(icon_for(state));
-        let _ = self.icon.set_tooltip(Some(state.tooltip()));
+        let _ = self.icon.set_tooltip(Some(state.tooltip(&detail)));
+        self.detail = detail;
     }
 }

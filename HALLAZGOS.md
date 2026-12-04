@@ -150,6 +150,16 @@ Se confirmó cambiando P1 de B a A y viendo `XX` pasar de `01` a `00`.
 
 Además, en modo software iCUE resuelve las asignaciones por software, igual que `scuf_macros.py`: lee la paleta en Col04 e inyecta por `ScufOneCtl0`.
 
+## Estabilidad y varios controles
+
+- **El control vuelve solo a modo hardware** (prop `0x03` = 1) tras un reset, reposo o suspensión del puerto USB. En modo 1 deja de reportar paletas en Col04 y rechaza escrituras con status `0x09`.
+- **El keepalive `02 08 12` se acepta (status 0) aun en modo hardware**, así que no sirve para detectar la caída: hay que leer `0x03` (`02 08 02 03`) periódicamente. La app lo hace cada 2 s y re-sincroniza (modo 2 + `84`/`85`/`c0`).
+- **Respuestas en Col03:** `01 00 <opcode> <status> <valor u32 LE>`; leer con un handle overlapped propio, descartando acks viejos antes de cada pedido.
+- **Suspensión selectiva de USB** de Windows (plan de energía, `2a737441…\48e6b7a6…`) activada = causa principal de caídas.
+- **Prueba de resistencia** (`--stress N`): forzar modo hardware + re-sincronizar + reabrir handles cada 10 rondas → 500/500 recuperadas; tras ~cientos de cambios de modo seguidos el control puede dejar de responder ~1 s y se recupera reabriendo.
+- **Varios controles:** cada `\\.\ScufOneCtl<n>` (n = 0..4) devuelve en el IOCTL `0x22E848` el **serial USB** del control (UTF-16), igual al último segmento del device instance `USB\VID_2E95&PID_434D\<serial>`. Las colecciones HID de un mismo control comparten el prefijo de instancia (`9&21192933&0&000x`); el serial se obtiene subiendo dos padres en el árbol PnP (HID → interfaz MI_04 → dispositivo compuesto).
+- **Receptor:** PIDs `0x434E` (sin control) / `0x5046` (control emparejado), byte de enlace `0x09` en vez de `0x08` (según el informe externo y ZeroCue; **no probado** con hardware propio).
+
 ## Conflictos y trampas
 
 - **iCUE** tiene que estar cerrado: también pone el modo software y pelea por el control.

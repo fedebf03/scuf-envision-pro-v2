@@ -19,6 +19,10 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
         widgets::toggle(ui, &mut app.config.auto_switch);
         ui.label("Cambiar de perfil automáticamente según la ventana activa");
     });
+    ui.horizontal(|ui| {
+        widgets::toggle(ui, &mut app.config.combo_profile_switch);
+        ui.label("Mantener S1+S2 un segundo en el control pasa al perfil siguiente");
+    });
     ui.add_space(10.0);
     if app.sel_profile >= app.config.profiles.len() {
         app.sel_profile = 0;
@@ -59,6 +63,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
         ui.horizontal(|ui| {
             if theme::icon_button(ui, icons::ADD, "Nuevo").clicked() {
                 app.config.profiles.push(Profile {
+                    color: None,
                     name: format!("Perfil {}", app.config.profiles.len() + 1),
                     games: vec![],
                     bindings: vec![],
@@ -100,6 +105,24 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             ui.set_width(ui.available_width());
             theme::section_title(ui, "Nombre");
             ui.text_edit_singleline(&mut app.config.profiles[sel].name);
+            ui.add_space(8.0);
+            theme::section_title(ui, "Color de la tira con este perfil");
+            ui.horizontal(|ui| {
+                let mut on = app.config.profiles[sel].color.is_some();
+                if widgets::toggle(ui, &mut on).changed() {
+                    app.config.profiles[sel].color = on.then_some([34, 211, 238]);
+                }
+                if let Some(c) = app.config.profiles[sel].color.as_mut() {
+                    ui.color_edit_button_srgb(c);
+                    ui.label(
+                        RichText::new("se aplica al activar el perfil")
+                            .small()
+                            .color(theme::WEAK),
+                    );
+                } else {
+                    ui.label(RichText::new("usa el color del control").small().color(theme::WEAK));
+                }
+            });
             ui.add_space(8.0);
             theme::section_title(ui, "Juegos que lo activan (nombre del .exe, admite *)");
             let mut remove = None;
@@ -189,6 +212,7 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
                         )),
                     )
                     .clicked()
+                    && confirmed(app, format!("profile-{sel}"))
                 {
                     app.config.profiles.remove(sel);
                     if app.config.active_profile >= sel && app.config.active_profile > 0 {
@@ -199,4 +223,20 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             });
         });
     });
+}
+
+/// Two-step delete: the first click arms the button (and warns), the second one confirms.
+pub fn confirmed(app: &mut App, id: String) -> bool {
+    if app.confirm.as_deref() == Some(id.as_str()) {
+        app.confirm = None;
+        true
+    } else {
+        app.confirm = Some(id);
+        app.toast(
+            icons::WARNING,
+            theme::WARN,
+            "Tocá de nuevo para confirmar (se puede deshacer con Ctrl+Z)",
+        );
+        false
+    }
 }

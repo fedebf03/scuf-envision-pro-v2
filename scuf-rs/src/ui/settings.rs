@@ -70,6 +70,10 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &crate::engine::Status) {
             theme::section_title(ui, "Inicio y bandeja");
         });
         for (value, label) in [
+            (
+                &mut app.config.exit_on_protected,
+                "Cerrar el programa al abrir un juego protegido",
+            ),
             (&mut app.config.start_with_windows, "Iniciar con Windows"),
             (&mut app.config.start_minimized, "Iniciar minimizado en la bandeja"),
             (

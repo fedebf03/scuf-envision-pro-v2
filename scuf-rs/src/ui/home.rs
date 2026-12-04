@@ -43,6 +43,34 @@ fn stat(ui: &mut Ui, icon: &str, label: &str, value: String) {
 pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
     theme::page_header(ui, "Inicio", "Estado del control y resumen del perfil.");
 
+    let missing_driver = status.error.as_deref().is_some_and(|e| e.contains("ScufOneCtl"));
+    if app.usb_suspend || missing_driver {
+        theme::card().stroke(egui::Stroke::new(1.0, theme::WARN)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(theme::icon(icons::WARNING, 18.0).color(theme::WARN));
+                ui.label(theme::bold("Revisión del sistema", 16.0));
+            });
+            if app.usb_suspend {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("La suspensión selectiva de USB está activada: Windows puede dormir el puerto y el control se cae a modo hardware.");
+                    if theme::icon_button(ui, icons::CHECK, "Arreglar").clicked() {
+                        if crate::power::disable_usb_suspend() {
+                            app.usb_suspend = crate::power::usb_suspend_enabled();
+                            app.toast(icons::CHECK, theme::OK, "Suspensión selectiva de USB desactivada");
+                        } else {
+                            app.toast(icons::WARNING, theme::BAD, "No se pudo cambiar (ver INSTALAR.md, paso 3)");
+                        }
+                    }
+                });
+            }
+            if missing_driver {
+                ui.label("No se encontró el driver de SCUF (\\\\.\\ScufOneCtl). Instalá iCUE una vez o el «Envision Driver (Without iCUE)» de SCUF.");
+            }
+        });
+        ui.add_space(12.0);
+    }
+
     let (color, title) = link_style(&status.link);
     let icon = match status.link {
         Link::Connected => icons::GAME,

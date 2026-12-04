@@ -10,7 +10,7 @@ mod macro_edit;
 mod monitor;
 mod pad_art;
 mod photo;
-mod profiles;
+pub mod profiles;
 mod settings;
 pub mod theme;
 mod timeline;
@@ -80,6 +80,17 @@ pub struct App {
     quitting: bool,
     /// Serial of the controller the pages show.
     pub sel_device: Option<String>,
+    /// Saved configs before each change (Ctrl+Z) and undone ones (Ctrl+Y).
+    history: Vec<Config>,
+    future: Vec<Config>,
+    /// Result of the USB selective suspend check (refreshed every 30 s).
+    pub usb_suspend: bool,
+    usb_checked: Option<Instant>,
+    /// Id of a delete button waiting for confirmation.
+    pub confirm: Option<String>,
+    /// Drift measurement in progress: (start, max |value| per axis LX, LY, RX, RY).
+    pub drift: Option<(Instant, [i32; 4])>,
+    pub drift_result: Option<[u8; 2]>,
 }
 
 impl App {
@@ -130,6 +141,13 @@ impl App {
             last_status: None,
             quitting: false,
             sel_device: None,
+            history: Vec::new(),
+            future: Vec::new(),
+            usb_suspend: false,
+            usb_checked: None,
+            confirm: None,
+            drift: None,
+            drift_result: None,
         }
     }
 
@@ -166,12 +184,46 @@ impl App {
         if let Some(t) = &self.tray {
             t.set_enabled(self.config.enabled);
         }
+        self.history.push(self.saved.clone());
+        if self.history.len() > 50 {
+            self.history.remove(0);
+        }
+        self.future.clear();
         self.engine.send(Cmd::Config(Box::new(self.config.clone())));
         if let Err(e) = config::save(&self.config) {
             self.toast(icons::WARNING, theme::BAD, format!("No se pudo guardar: {e}"));
         }
         self.saved = self.config.clone();
         self.changed_at = None;
+    }
+
+    /// Ctrl+Z / Ctrl+Y over the whole configuration.
+    fn undo_redo(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return; // text fields have their own undo
+        }
+        let (undo, redo) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            (
+                cmd && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
+                cmd && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+            )
+        });
+        let (from, to, label) = if undo {
+            (&mut self.history, &mut self.future, "Deshecho")
+        } else if redo {
+            (&mut self.future, &mut self.history, "Rehecho")
+        } else {
+            return;
+        };
+        let Some(cfg) = from.pop() else { return };
+        to.push(self.config.clone());
+        self.config = cfg;
+        self.saved = self.config.clone();
+        self.changed_at = None;
+        self.engine.send(Cmd::Config(Box::new(self.config.clone())));
+        let _ = config::save(&self.config);
+        self.toast(icons::SYNC, theme::ACCENT, format!("{label} (Ctrl+Z / Ctrl+Y)"));
     }
 
     fn finish_recording(&mut self) {
@@ -218,12 +270,45 @@ impl App {
 
     /// Toasts and tray icon follow engine status changes. `status` is the global one.
     fn react_to_status(&mut self, status: &Status) {
+        let detail: Vec<String> = status
+            .devices
+            .iter()
+            .map(|d| {
+                let b = d.info.battery.map_or(String::new(), |b| format!(" {b} %"));
+                format!("{}{b}", self.device_name(status, &d.serial))
+            })
+            .collect();
         if let Some(tray) = &mut self.tray {
-            tray.set_state(match status.link {
+            let state = match status.link {
                 Link::Connected => TrayState::Active,
                 Link::Icue => TrayState::Problem,
                 _ => TrayState::Idle,
-            });
+            };
+            tray.set_state(state, detail.join(" · "));
+        }
+        // Low battery warning (once per controller per crossing).
+        let low: Vec<(String, u32)> = self
+            .last_status
+            .as_ref()
+            .map(|prev| {
+                status
+                    .devices
+                    .iter()
+                    .filter_map(|d| {
+                        let before = prev
+                            .devices
+                            .iter()
+                            .find(|p| p.serial == d.serial)
+                            .and_then(|p| p.info.battery)?;
+                        let b = d.info.battery?;
+                        (b <= 15 && before > 15).then(|| (d.serial.clone(), b))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (serial, b) in low {
+            let name = self.device_name(status, &serial);
+            self.toast(icons::BATTERY, theme::WARN, format!("{name}: batería baja ({b} %)"));
         }
         // Keep the selection on a connected controller.
         if !self
@@ -489,6 +574,16 @@ impl eframe::App for App {
         }
         let status = self.engine.status().clone();
         self.react_to_status(&status);
+        if self.config.exit_on_protected && matches!(status.link, Link::Protected(_)) && !self.quitting {
+            crate::log::event("juego protegido abierto: cerrando el programa");
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        self.undo_redo(ctx);
+        if self.usb_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.usb_checked = Some(Instant::now());
+            self.usb_suspend = crate::power::usb_suspend_enabled();
+        }
         self.finish_recording();
         self.persist(false);
         if self.changed_at.is_some() {

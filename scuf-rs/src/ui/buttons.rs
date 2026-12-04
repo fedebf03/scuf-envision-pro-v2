@@ -273,6 +273,7 @@ fn action_icon(a: &Action) -> &'static str {
         Action::Turbo { .. } => icons::BOLT,
         Action::Toggle { .. } => icons::CHECK,
         Action::Shift { .. } => icons::LAYERS,
+        Action::Key { .. } => "\u{E765}",
     }
 }
 
@@ -368,6 +369,27 @@ fn binding_editor(app: &mut App, ui: &mut Ui, p: usize, i: usize) -> bool {
                 latch,
                 "Queda fija hasta volver a apretar (si no, solo mientras lo mantenés)",
             );
+        }
+        Action::Key { vk, ctrl, shift, alt } => {
+            ui.label(
+                RichText::new("Mientras lo mantenés, la PC recibe esta tecla o clic:")
+                    .small()
+                    .color(theme::WEAK),
+            );
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("key", i))
+                    .selected_text(config::key_name(*vk))
+                    .height(320.0)
+                    .show_ui(ui, |ui| {
+                        for (code, name) in config::KEYS {
+                            ui.selectable_value(vk, *code, *name);
+                        }
+                    });
+                ui.checkbox(ctrl, "Ctrl");
+                ui.checkbox(shift, "Shift");
+                ui.checkbox(alt, "Alt");
+            });
+            ui.label(RichText::new("Ideal para push-to-talk, multimedia o atajos. En juegos protegidos se desactiva junto con todo lo demás.").small().color(theme::WEAK));
         }
         Action::Macro { .. } => {}
     }

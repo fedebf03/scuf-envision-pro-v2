@@ -22,6 +22,86 @@ pub const PAD_BUTTONS: &[(&str, u16)] = &[
     ("Guide", 0x0400),
 ];
 
+/// Keys offered by the "Tecla / mouse" action: (Windows virtual-key code, name).
+pub const KEYS: &[(u16, &str)] = &[
+    (0x01, "Clic izquierdo"),
+    (0x02, "Clic derecho"),
+    (0x04, "Clic central"),
+    (0x20, "Espacio"),
+    (0x0D, "Enter"),
+    (0x1B, "Esc"),
+    (0x09, "Tab"),
+    (0x08, "Retroceso"),
+    (0x10, "Shift"),
+    (0x11, "Ctrl"),
+    (0x12, "Alt"),
+    (0x26, "Flecha arriba"),
+    (0x28, "Flecha abajo"),
+    (0x25, "Flecha izq."),
+    (0x27, "Flecha der."),
+    (0xB3, "Play/Pausa"),
+    (0xB0, "Siguiente pista"),
+    (0xB1, "Pista anterior"),
+    (0xAF, "Subir volumen"),
+    (0xAE, "Bajar volumen"),
+    (0xAD, "Silenciar"),
+    (0x2C, "Impr Pant"),
+    (0x70, "F1"),
+    (0x71, "F2"),
+    (0x72, "F3"),
+    (0x73, "F4"),
+    (0x74, "F5"),
+    (0x75, "F6"),
+    (0x76, "F7"),
+    (0x77, "F8"),
+    (0x78, "F9"),
+    (0x79, "F10"),
+    (0x7A, "F11"),
+    (0x7B, "F12"),
+    (0x30, "0"),
+    (0x31, "1"),
+    (0x32, "2"),
+    (0x33, "3"),
+    (0x34, "4"),
+    (0x35, "5"),
+    (0x36, "6"),
+    (0x37, "7"),
+    (0x38, "8"),
+    (0x39, "9"),
+    (0x41, "A"),
+    (0x42, "B"),
+    (0x43, "C"),
+    (0x44, "D"),
+    (0x45, "E"),
+    (0x46, "F"),
+    (0x47, "G"),
+    (0x48, "H"),
+    (0x49, "I"),
+    (0x4A, "J"),
+    (0x4B, "K"),
+    (0x4C, "L"),
+    (0x4D, "M"),
+    (0x4E, "N"),
+    (0x4F, "O"),
+    (0x50, "P"),
+    (0x51, "Q"),
+    (0x52, "R"),
+    (0x53, "S"),
+    (0x54, "T"),
+    (0x55, "U"),
+    (0x56, "V"),
+    (0x57, "W"),
+    (0x58, "X"),
+    (0x59, "Y"),
+    (0x5A, "Z"),
+];
+
+pub fn key_name(vk: u16) -> String {
+    KEYS.iter()
+        .find(|(k, _)| *k == vk)
+        .map_or(format!("0x{vk:02X}"), |(_, n)| n.to_string())
+}
+
 pub fn button_names(mask: u16) -> String {
     let names: Vec<&str> = PAD_BUTTONS
         .iter()
@@ -184,6 +264,13 @@ pub enum Action {
     Toggle { out: Output },
     /// Switches the other buttons to another layer (while held, or latched).
     Shift { layer: u8, latch: bool },
+    /// Keyboard key, mouse button or media key on the PC (Windows virtual-key code), while held.
+    Key {
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
 }
 
 impl Action {
@@ -194,10 +281,11 @@ impl Action {
             Action::Turbo { .. } => "Turbo",
             Action::Toggle { .. } => "Mantener (toggle)",
             Action::Shift { .. } => "Capa (shift)",
+            Action::Key { .. } => "Tecla / mouse",
         }
     }
 
-    pub fn defaults() -> [Action; 5] {
+    pub fn defaults() -> [Action; 6] {
         [
             Action::Remap {
                 out: Output::buttons(0x1000),
@@ -226,6 +314,12 @@ impl Action {
                 out: Output::buttons(0x1000),
             },
             Action::Shift { layer: 1, latch: false },
+            Action::Key {
+                vk: 0x20,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
         ]
     }
 
@@ -250,6 +344,15 @@ impl Action {
             Action::Turbo { out, hz } => format!("Turbo {} a {hz:.0} Hz", out.describe()),
             Action::Toggle { out } => format!("Toggle {}", out.describe()),
             Action::Shift { layer, latch } => format!("Capa {layer}{}", if *latch { " (fija)" } else { "" }),
+            Action::Key { vk, ctrl, shift, alt } => {
+                let mut s = String::new();
+                for (on, m) in [(ctrl, "Ctrl+"), (shift, "Shift+"), (alt, "Alt+")] {
+                    if *on {
+                        s.push_str(m);
+                    }
+                }
+                format!("Tecla {s}{}", key_name(*vk))
+            }
         }
     }
 }
@@ -411,6 +514,9 @@ pub struct Binding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    /// Light bar color while this profile is active (overrides the controller's color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
     /// Executable names that activate this profile automatically when focused.
     #[serde(default)]
     pub games: Vec<String>,
@@ -450,6 +556,12 @@ pub struct Config {
     pub close_to_tray: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Hold S1+S2 for a second on a controller to cycle its profile.
+    #[serde(default = "yes")]
+    pub combo_profile_switch: bool,
+    /// Quit the app (instead of only releasing the controllers) when a protected game opens.
+    #[serde(default)]
+    pub exit_on_protected: bool,
 }
 
 fn yes() -> bool {
@@ -525,6 +637,7 @@ impl Default for Config {
                 })
                 .collect(),
             profiles: vec![Profile {
+                color: None,
                 name: "Predeterminado".into(),
                 games: vec![],
                 bindings: vec![Binding {
@@ -544,6 +657,8 @@ impl Default for Config {
             start_minimized: false,
             close_to_tray: true,
             enabled: true,
+            combo_profile_switch: true,
+            exit_on_protected: false,
         }
     }
 }
@@ -585,8 +700,37 @@ pub fn load() -> Config {
     }
 }
 
+/// Keeps one backup per day of the previous config (last 7 days) in `%APPDATA%\ScufMacros\backups`.
+fn backup() {
+    let src = path();
+    if !src.exists() {
+        return;
+    }
+    let backups = dir().join("backups");
+    let _ = std::fs::create_dir_all(&backups);
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400);
+    let target = backups.join(format!("config-{day}.json"));
+    if !target.exists() {
+        let _ = std::fs::copy(&src, &target);
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&backups)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    while files.len() > 7 {
+        let _ = std::fs::remove_file(files.remove(0));
+    }
+}
+
 pub fn save(config: &Config) -> std::io::Result<()> {
     std::fs::create_dir_all(dir())?;
+    backup();
     let tmp = dir().join("config.json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(config).expect("config serializes"))?;
     std::fs::rename(tmp, path())
