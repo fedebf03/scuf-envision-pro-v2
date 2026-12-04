@@ -47,6 +47,8 @@ pub struct Status {
     pub error: Option<String>,
     pub processes: Vec<String>,
     pub device: Option<DeviceInfo>,
+    /// Times the controller dropped out of software mode and was re-synced.
+    pub resyncs: u32,
 }
 
 /// What the controller reports about itself (read on connect).
@@ -187,6 +189,9 @@ struct Connection {
     reader: JoinHandle<()>,
     last_keepalive: Instant,
     last_battery: Instant,
+    last_health: Instant,
+    /// Consecutive health checks without a reply.
+    misses: u8,
     applied: DeviceSettings,
     info: DeviceInfo,
 }
@@ -221,6 +226,8 @@ impl Connection {
             reader,
             last_keepalive: Instant::now(),
             last_battery: Instant::now(),
+            last_health: Instant::now(),
+            misses: 0,
             applied: settings.clone(),
             info,
         })
@@ -253,6 +260,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
     let mut processes: Vec<String> = Vec::new();
     let mut extra = 0u16;
     let mut error: Option<String> = None;
+    let mut resyncs = 0u32;
 
     loop {
         let link = if !config.enabled {
@@ -313,6 +321,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             error: error.clone(),
             processes: processes.clone(),
             device: conn.as_ref().map(|c| c.info.clone()),
+            resyncs,
         };
         {
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,13 +392,14 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             default(timeout) => {}
         }
 
+        let mut lost: Option<String> = None;
         if let Some(c) = conn.as_mut() {
             let out = machine.tick(Instant::now());
             if out != last_sent {
-                if let Err(e) = c.pad.send(&out) {
-                    error = Some(format!("Error al inyectar: {e}"));
+                match c.pad.send(&out) {
+                    Ok(()) => last_sent = out,
+                    Err(e) => lost = Some(format!("falló la inyección ({e})")),
                 }
-                last_sent = out;
             }
             if c.last_keepalive.elapsed() >= Duration::from_secs(5) {
                 let _ = c.pad.keepalive();
@@ -403,6 +413,51 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                 c.info.battery = c.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
                 c.last_battery = Instant::now();
             }
+            // Health check: the controller silently falls back to hardware mode after a reset, sleep,
+            // USB suspend or a missed keepalive, and then stops reporting paddles. Avoid stalling a
+            // running macro unless it has been a while.
+            let due = c.last_health.elapsed() >= Duration::from_secs(if machine.busy() { 6 } else { 2 });
+            if lost.is_none() && due {
+                c.last_health = Instant::now();
+                match c.pad.mode() {
+                    Some(2) => c.misses = 0,
+                    Some(_) => {
+                        c.misses = 0;
+                        let [l, r] = c.applied.rumble.unwrap_or([100, 100]);
+                        if c.pad.start_session(l, r).is_ok() {
+                            apply_settings(
+                                &c.pad,
+                                &c.applied,
+                                &DeviceSettings {
+                                    rumble: c.applied.rumble,
+                                    ..Default::default()
+                                },
+                            );
+                            machine = Machine::new(&config.profiles[profile], &button_bits(&config));
+                            last_sent = Output::default();
+                            let _ = c.pad.send(&last_sent);
+                            extra = 0;
+                            resyncs += 1;
+                        }
+                    }
+                    None => {
+                        c.misses += 1;
+                        if c.misses >= 3 {
+                            lost = Some("el control dejó de responder".into());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reason) = lost
+            && let Some(c) = conn.take()
+        {
+            c.close(false);
+            error = Some(format!("Reconectando: {reason}"));
+            machine = Machine::new(&config.profiles[profile], &button_bits(&config));
+            last_sent = Output::default();
+            extra = 0;
+            last_attempt = None;
         }
     }
 

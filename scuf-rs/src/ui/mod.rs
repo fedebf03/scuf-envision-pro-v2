@@ -219,6 +219,13 @@ impl App {
                 Link::Searching => {}
             }
         }
+        if status.resyncs > prev.resyncs {
+            self.toast(
+                icons::SYNC,
+                theme::ACCENT,
+                "Control re-sincronizado (había vuelto a modo hardware)",
+            );
+        }
         if prev.profile != status.profile
             && let Some(p) = self.config.profiles.get(status.profile)
         {

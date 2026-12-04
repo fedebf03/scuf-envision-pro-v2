@@ -168,12 +168,35 @@ impl Pad {
             ctl,
             analog_flags: [0; 6],
         };
-        pad.command(SOFTWARE_MODE)?;
-        // Same session setup as iCUE: rumble scales (without them the motors stay silent) and trigger backend.
-        pad.set_prop(0x84, 100, 1)?;
-        pad.set_prop(0x85, 100, 1)?;
-        pad.set_prop(0xc0, 1, 1)?;
+        // Like iCUE/ZeroCue: confirm the controller accepted software mode, retrying a few times.
+        let mut ok = false;
+        for _ in 0..3 {
+            pad.start_session(100, 100)?;
+            if pad.mode() == Some(2) {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if !ok {
+            return Err(io::Error::other("el control no aceptó el modo software"));
+        }
         Ok((pad, Reader { input }))
+    }
+
+    /// Software mode + the rest of iCUE's session setup: rumble scales (without them the motors stay
+    /// silent; the mode change resets them) and trigger backend.
+    pub fn start_session(&self, rumble_l: u8, rumble_r: u8) -> io::Result<()> {
+        self.command(SOFTWARE_MODE)?;
+        self.set_prop(0x84, rumble_l as u32, 1)?;
+        self.set_prop(0x85, rumble_r as u32, 1)?;
+        self.set_prop(0xc0, 1, 1)
+    }
+
+    /// Current operating mode (property 0x03): 1 = hardware, 2 = software (host), 4 = sleep.
+    /// The controller drops back to 1 by itself after a reset, sleep or missed keepalives.
+    pub fn mode(&self) -> Option<u32> {
+        self.get_prop(0x03)
     }
 
     /// `02 08 01 <prop> 00 <value LE, width bytes>`

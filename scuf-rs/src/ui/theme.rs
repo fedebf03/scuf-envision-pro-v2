@@ -157,12 +157,16 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.active.weak_bg_fill = ACCENT_DIM;
     v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     v.window_corner_radius = CornerRadius::same(12);
+    // Sliders: filled accent track to the left of a round handle.
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
     ctx.set_visuals(v);
 
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(12.0, 6.0);
         s.spacing.interact_size.y = 30.0;
+        s.spacing.slider_width = 220.0;
         s.text_styles = [
             (TextStyle::Heading, FontId::new(26.0, bold_family())),
             (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
