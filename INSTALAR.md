@@ -14,8 +14,7 @@ Guía para dejar el programa funcionando en una PC nueva, con un SCUF Envision P
 
 ## 2. Copiar el programa
 
-**Opción rápida:** copiar `SCUF ENVISION PRO v2.exe` e `instalar.ps1` a la PC nueva, en la misma carpeta, y ejecutar `instalar.ps1` (clic derecho → *Ejecutar con PowerShell*). Instala el programa en `%LOCALAPPDATA%\Programs`, crea los accesos directos y desactiva la suspensión selectiva de USB. Si no, a mano:
-
+**Opción rápida:** descargar `SCUF-ENVISION-PRO-v2.zip` de *Releases* en GitHub (o copiar `SCUF ENVISION PRO v2.exe` e `instalar.ps1` a una misma carpeta), descomprimir y ejecutar `instalar.ps1` (clic derecho → *Ejecutar con PowerShell*). Instala el programa en `%LOCALAPPDATA%\Programs`, crea los accesos directos y desactiva la suspensión selectiva de USB. Si SmartScreen avisa al abrirlo: *Más información → Ejecutar de todas formas*. Si no, a mano:
 
 1. Copiar `SCUF ENVISION PRO v2.exe` a una carpeta, por ejemplo `C:\SCUF`.
 2. Crear un acceso directo en el escritorio (clic derecho → Enviar a → Escritorio). Desde PowerShell:

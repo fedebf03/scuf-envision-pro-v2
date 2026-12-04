@@ -183,7 +183,8 @@ Además, en modo software iCUE resuelve las asignaciones por software, igual que
 
 | Archivo | Qué hace |
 |---|---|
-| `scuf_macros.py` / `.exe` | Programa de macros. Lee `macros.json` (se recarga en caliente) y `botones.json` |
-| `identificar_botones.py` / `.exe` | Asigna nombres a los botones extra y guarda `botones.json` |
-| `macros.json` | `"P1": ["X:40", "A:40", "B:40"]`, combinaciones con `+`, `gap_ms` entre pasos |
+| `scuf-rs/` | Aplicación actual (Rust) |
+| `legacy/scuf_macros.py` | Primera versión: programa de macros. Lee `macros.json` (se recarga en caliente) y `botones.json` |
+| `legacy/identificar_botones.py` | Asigna nombres a los botones extra y guarda `botones.json` |
+| `legacy/macros.json` | `"P1": ["X:40", "A:40", "B:40"]`, combinaciones con `+`, `gap_ms` entre pasos |
 | `re/` | Scripts de investigación (hooks de Frida, pruebas de lectura, inyección y mezcla) |

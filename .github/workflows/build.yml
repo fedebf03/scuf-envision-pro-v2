@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: scuf-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scuf-rs
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = New-Item -ItemType Directory -Force ../dist
+          Copy-Item target/release/scuf-envision-pro-v2.exe "$out/SCUF ENVISION PRO v2.exe"
+          Copy-Item ../instalar.ps1, ../INSTALAR.md $out
+          Compress-Archive -Path "$out/*" -DestinationPath ../SCUF-ENVISION-PRO-v2.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SCUF-ENVISION-PRO-v2
+          path: SCUF-ENVISION-PRO-v2.zip
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SCUF-ENVISION-PRO-v2.zip
+          generate_release_notes: true
