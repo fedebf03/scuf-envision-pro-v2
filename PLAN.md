@@ -9,7 +9,7 @@
 6. Prueba de resistencia `--stress N` (caídas forzadas y reapertura de handles).
 
 ## Fase 2 — Varios controles
-Motor por dispositivo (`ScufOneCtl0..4`, emparejado por serial), configuración por serial, selector de control en la UI. Tabla de modelos: Gen 1 cable (probado), Gen 1 receptor y V2 (experimentales).
+Solo el modelo del usuario (`2E95:434D`, tiene 3). Motor por dispositivo (`ScufOneCtl0..4`, emparejado por serial), configuración por serial, selector de control en la UI. Receptor inalámbrico (`434E`/`5046`, byte de enlace `0x09`): se agrega, a probar en la PC donde juega con receptor.
 
 ## Fase 3 — Interfaz
 Asistente de primer uso, timeline con zoom/selección/deshacer, curvas de 5 puntos, notificaciones de Windows, pulido general.

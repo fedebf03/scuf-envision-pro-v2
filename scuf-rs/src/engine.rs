@@ -1,5 +1,6 @@
-//! Background thread that owns the controller: connects, reads paddles, runs the machine and injects.
-//! It releases the controller (hardware mode) whenever macros are off, a protected game runs or iCUE is open.
+//! Background thread that owns the controllers: finds and connects every one, reads paddles, runs a macro
+//! machine per controller and injects. Releases them (hardware mode) whenever macros are off, a protected
+//! game runs or iCUE is open.
 
 use crate::config::{self, Config, DeviceSettings, Output};
 use crate::device::{self, Ack, Pad};
@@ -17,14 +18,14 @@ pub enum Cmd {
         names: Vec<String>,
         foreground: Option<String>,
     },
-    /// Play these steps once on the controller ("Probar en el control").
-    Test(Vec<config::Step>),
+    /// Play these steps once on a controller ("Probar en el control"), by serial (`None` = all).
+    Test(Option<String>, Vec<config::Step>),
     Shutdown,
 }
 
 enum Input {
-    Bits(u16, Instant),
-    Lost(String),
+    Bits(Arc<str>, u16, Instant),
+    Lost(Arc<str>, String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,22 +38,60 @@ pub enum Link {
     Icue,
 }
 
+/// One connected controller.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Status {
-    pub link: Link,
+pub struct DeviceStatus {
+    pub serial: String,
+    pub name: String,
+    pub wireless: bool,
     pub profile: usize,
     pub layer: u8,
     pub extra: u16,
     pub output: Output,
+    pub info: DeviceInfo,
+    pub resyncs: u32,
+    pub reconnects: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// Global state (Connected = at least one controller).
+    pub link: Link,
     pub error: Option<String>,
     pub processes: Vec<String>,
-    pub device: Option<DeviceInfo>,
-    /// Times the controller dropped out of software mode and was re-synced.
-    pub resyncs: u32,
-    /// Times the connection was rebuilt from scratch.
-    pub reconnects: u32,
+    pub devices: Vec<DeviceStatus>,
     /// Times the engine thread crashed and was restarted.
     pub restarts: u32,
+    // View of the selected controller (filled by `view`).
+    pub profile: usize,
+    pub layer: u8,
+    pub extra: u16,
+    pub output: Output,
+    pub device: Option<DeviceInfo>,
+    pub resyncs: u32,
+    pub reconnects: u32,
+}
+
+impl Status {
+    /// Status as seen for one controller (`None` or unknown serial = the first one).
+    pub fn view(&self, serial: Option<&str>) -> Status {
+        let mut s = self.clone();
+        let d = serial
+            .and_then(|x| self.devices.iter().find(|d| d.serial == x))
+            .or(self.devices.first());
+        if let Some(d) = d {
+            s.profile = d.profile;
+            s.layer = d.layer;
+            s.extra = d.extra;
+            s.output = d.output;
+            s.device = Some(d.info.clone());
+            s.resyncs = d.resyncs;
+            s.reconnects = d.reconnects;
+        } else if s.link == Link::Connected {
+            s.link = Link::Searching;
+        }
+        s
+    }
 }
 
 /// What the controller reports about itself (read on connect).
@@ -193,7 +232,7 @@ impl Engine {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Releases the controller and waits for the thread to finish.
+    /// Releases the controllers and waits for the thread to finish.
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(Cmd::Shutdown);
         if let Some(t) = self.thread.take() {
@@ -202,51 +241,74 @@ impl Engine {
     }
 }
 
-struct Connection {
+fn button_bits(config: &Config) -> Vec<(String, u16)> {
+    config.buttons.iter().map(|b| (b.name.clone(), b.bit)).collect()
+}
+
+/// One connected controller with its own connection, macro machine and health state.
+struct Slot {
+    serial: Arc<str>,
+    wireless: bool,
     pad: Pad,
     stop: Arc<AtomicBool>,
     reader: JoinHandle<()>,
-    last_keepalive: Instant,
-    last_battery: Instant,
-    /// Consecutive health checks without a reply.
-    misses: u8,
+    machine: Machine,
+    profile: usize,
+    last_sent: Output,
+    extra: u16,
     applied: DeviceSettings,
     info: DeviceInfo,
+    last_keepalive: Instant,
+    last_battery: Instant,
+    /// Consecutive keepalives without a reply.
+    misses: u8,
+    resyncs: u32,
 }
 
-impl Connection {
-    fn open(input: Sender<Input>, settings: &DeviceSettings) -> std::io::Result<Connection> {
-        let (pad, reader) = Pad::open()?;
+impl Slot {
+    fn open(dev: &device::Found, taken: &[String], input: Sender<Input>, config: &Config) -> std::io::Result<Slot> {
+        let (pad, reader) = Pad::open(dev, taken)?;
+        let settings = config.settings_for(&dev.serial).clone();
         // Pad::open already set rumble to 100/100.
         apply_settings(
             &pad,
-            settings,
+            &settings,
             &DeviceSettings {
                 rumble: Some([100, 100]),
                 ..Default::default()
             },
         );
         let info = read_info(&pad);
+        let serial: Arc<str> = dev.serial.as_str().into();
         let stop = Arc::new(AtomicBool::new(false));
-        let s = stop.clone();
+        let (s, key) = (stop.clone(), serial.clone());
         let reader = std::thread::Builder::new().name("reader".into()).spawn(move || {
             let tx = input.clone();
+            let k = key.clone();
             let res = reader.run(s, |bits| {
-                let _ = tx.send(Input::Bits(bits, Instant::now()));
+                let _ = tx.send(Input::Bits(k.clone(), bits, Instant::now()));
             });
             if let Err(e) = res {
-                let _ = input.send(Input::Lost(e.to_string()));
+                let _ = input.send(Input::Lost(key, e.to_string()));
             }
         })?;
-        Ok(Connection {
+        let profile = profile_for(config, &dev.serial, None);
+        Ok(Slot {
+            serial,
+            wireless: dev.wireless,
             pad,
             stop,
             reader,
+            machine: Machine::new(&config.profiles[profile], &button_bits(config)),
+            profile,
+            last_sent: Output::default(),
+            extra: 0,
+            applied: settings,
+            info,
             last_keepalive: Instant::now(),
             last_battery: Instant::now(),
             misses: 0,
-            applied: settings.clone(),
-            info,
+            resyncs: 0,
         })
     }
 
@@ -255,118 +317,212 @@ impl Connection {
         let _ = self.reader.join();
         if release { self.pad.release() } else { self.pad.forget() }
     }
+
+    fn reset_machine(&mut self, config: &Config) {
+        self.machine = Machine::new(&config.profiles[self.profile], &button_bits(config));
+        self.last_sent = Output::default();
+        let _ = self.pad.send(&self.last_sent);
+        self.extra = 0;
+    }
+
+    /// Injection, keepalive/health and battery. Returns a reason if the connection must be rebuilt.
+    fn service(&mut self, config: &Config) -> Option<String> {
+        let out = self.machine.tick(Instant::now());
+        if out != self.last_sent {
+            match self.pad.send(&out) {
+                Ok(()) => self.last_sent = out,
+                Err(e) => return Some(format!("falló la inyección ({e})")),
+            }
+        }
+        if self.last_battery.elapsed() >= Duration::from_secs(60) {
+            self.info.battery = self.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
+            self.last_battery = Instant::now();
+        }
+        // Keepalive + mode check every 2 s (4 s while a macro runs, to avoid stalling it). The controller
+        // falls back to hardware mode by itself (reset, sleep, USB suspend) and the keepalive is acked even
+        // then, so the mode is read every time.
+        let every = Duration::from_secs(if self.machine.busy() { 4 } else { 2 });
+        if self.last_keepalive.elapsed() < every {
+            return None;
+        }
+        self.last_keepalive = Instant::now();
+        let ack = self.pad.keepalive();
+        if ack == Ack::NoReply {
+            self.misses += 1;
+            return (self.misses >= 3).then(|| "el control dejó de responder".into());
+        }
+        self.misses = 0;
+        let dropped = match ack {
+            Ack::Rejected(status) => Some(format!("keepalive rechazado (status {status:#04x})")),
+            _ => match self.pad.mode() {
+                Some(2) | None => None,
+                Some(m) => Some(format!("modo {m}")),
+            },
+        };
+        if let Some(why) = dropped {
+            crate::log::event(&format!(
+                "{}: salió del modo software ({why}); re-sincronizando",
+                self.serial
+            ));
+            let [l, r] = self.applied.rumble.unwrap_or([100, 100]);
+            if !self.pad.start_session(l, r) {
+                return Some("no se pudo re-sincronizar".into());
+            }
+            apply_settings(
+                &self.pad,
+                &self.applied,
+                &DeviceSettings {
+                    rumble: self.applied.rumble,
+                    ..Default::default()
+                },
+            );
+            self.reset_machine(config);
+            self.resyncs += 1;
+        } else if let Some(color) = self.applied.color {
+            // Software mode does not keep the light bar color on its own; refresh it.
+            let _ = self.pad.set_color(color);
+        }
+        None
+    }
 }
 
-fn button_bits(config: &Config) -> Vec<(String, u16)> {
-    config.buttons.iter().map(|b| (b.name.clone(), b.bit)).collect()
+/// Profile for a controller: its own fixed choice, else the game in focus, else the default.
+fn profile_for(config: &Config, serial: &str, foreground: Option<&str>) -> usize {
+    let fixed = config.controller(serial).and_then(|c| c.profile);
+    let auto = config
+        .auto_switch
+        .then(|| {
+            let fg = foreground?;
+            config
+                .profiles
+                .iter()
+                .position(|p| p.games.iter().any(|g| config::matches_pattern(g, fg)))
+        })
+        .flatten();
+    fixed
+        .or(auto)
+        .unwrap_or(config.active_profile)
+        .min(config.profiles.len() - 1)
 }
 
 fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify: impl Fn()) {
     unsafe { timeBeginPeriod(1) };
     let (in_tx, in_rx) = unbounded::<Input>();
-    let mut profile = config.active_profile.min(config.profiles.len().saturating_sub(1));
-    let mut machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-    let mut conn: Option<Connection> = None;
-    let mut last_attempt: Option<Instant> = None;
-    let mut last_sent = Output::default();
+    let mut slots: Vec<Slot> = Vec::new();
+    // Per-serial counters that survive reconnections, and when each serial last failed to open.
+    let mut reconnects: Vec<(Arc<str>, u32)> = Vec::new();
+    let mut failed: Vec<(String, Instant)> = Vec::new();
+    let mut last_scan: Option<Instant> = None;
     let mut protected: Option<String> = None;
     let mut icue = false;
     let mut foreground: Option<String> = None;
     let mut processes: Vec<String> = Vec::new();
-    let mut extra = 0u16;
     let mut error: Option<String> = None;
-    let mut resyncs = 0u32;
-    let mut reconnects = 0u32;
 
     loop {
-        let link = if !config.enabled {
-            Link::Disabled
+        let blocked = if !config.enabled {
+            Some(Link::Disabled)
         } else if let Some(p) = &protected {
-            Link::Protected(p.clone())
+            Some(Link::Protected(p.clone()))
         } else if icue {
-            Link::Icue
-        } else if conn.is_some() {
-            Link::Connected
+            Some(Link::Icue)
         } else {
-            Link::Searching
+            None
         };
-        let want = matches!(link, Link::Connected | Link::Searching);
-        if !want {
-            if let Some(c) = conn.take() {
-                crate::log::event(&format!("control liberado ({link:?})"));
-                c.close(true);
-                machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-                last_sent = Output::default();
-                extra = 0;
+        if let Some(link) = &blocked {
+            for s in slots.drain(..) {
+                crate::log::event(&format!("{}: control liberado ({link:?})", s.serial));
+                s.close(true);
             }
-        } else if conn.is_none() && last_attempt.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
-            last_attempt = Some(Instant::now());
-            if device::is_present() {
-                match Connection::open(in_tx.clone(), &config.device) {
-                    Ok(c) => {
+        } else if last_scan.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+            last_scan = Some(Instant::now());
+            let found = device::discover();
+            // Unplugged controllers.
+            let mut i = 0;
+            while i < slots.len() {
+                if found.iter().any(|f| *f.serial == *slots[i].serial) {
+                    i += 1;
+                } else {
+                    let s = slots.remove(i);
+                    crate::log::event(&format!("{}: desconectado", s.serial));
+                    s.close(false);
+                }
+            }
+            // New controllers (retry a failed one every 2 s).
+            failed.retain(|(_, t)| t.elapsed() < Duration::from_secs(2));
+            for dev in found {
+                if slots.iter().any(|s| *s.serial == dev.serial) || failed.iter().any(|(f, _)| *f == dev.serial) {
+                    continue;
+                }
+                let taken: Vec<String> = slots.iter().map(|s| s.pad.ctl_path.clone()).collect();
+                match Slot::open(&dev, &taken, in_tx.clone(), &config) {
+                    Ok(s) => {
                         crate::log::event(&format!(
-                            "conectado (firmware {})",
-                            c.info.firmware.as_deref().unwrap_or("?")
+                            "{}: conectado{} (firmware {}, {})",
+                            s.serial,
+                            if s.wireless { " por receptor" } else { "" },
+                            s.info.firmware.as_deref().unwrap_or("?"),
+                            s.pad.ctl_path
                         ));
-                        conn = Some(c);
+                        slots.push(s);
                         error = None;
                     }
                     Err(e) => {
-                        crate::log::event(&format!("no se pudo abrir el control: {e}"));
+                        crate::log::event(&format!("{}: no se pudo abrir: {e}", dev.serial));
                         error = Some(format!("No se pudo abrir el control: {e}"));
+                        failed.push((dev.serial, Instant::now()));
                     }
                 }
             }
         }
 
-        let target = config
-            .auto_switch
-            .then(|| {
-                let fg = foreground.as_deref()?;
-                config
-                    .profiles
-                    .iter()
-                    .position(|p| p.games.iter().any(|g| config::matches_pattern(g, fg)))
-            })
-            .flatten()
-            .unwrap_or(config.active_profile)
-            .min(config.profiles.len() - 1);
-        if target != profile {
-            profile = target;
-            machine.set_profile(&config.profiles[profile]);
+        for s in slots.iter_mut() {
+            let p = profile_for(&config, &s.serial, foreground.as_deref());
+            if p != s.profile {
+                s.profile = p;
+                s.machine.set_profile(&config.profiles[p]);
+            }
         }
 
-        let new_status = Status {
-            link: if want && conn.is_some() { Link::Connected } else { link },
-            profile,
-            layer: machine.layer(),
-            extra,
-            output: last_sent,
-            error: error.clone(),
-            processes: processes.clone(),
-            device: conn.as_ref().map(|c| c.info.clone()),
-            resyncs,
-            reconnects,
-            restarts: 0,
-        };
+        let link = blocked.clone().unwrap_or(if slots.is_empty() {
+            Link::Searching
+        } else {
+            Link::Connected
+        });
+        let devices = slots
+            .iter()
+            .map(|s| DeviceStatus {
+                serial: s.serial.to_string(),
+                name: config.controller(&s.serial).map(|c| c.name.clone()).unwrap_or_default(),
+                wireless: s.wireless,
+                profile: s.profile,
+                layer: s.machine.layer(),
+                extra: s.extra,
+                output: s.last_sent,
+                info: s.info.clone(),
+                resyncs: s.resyncs,
+                reconnects: reconnects.iter().find(|(k, _)| *k == s.serial).map_or(0, |(_, n)| *n),
+            })
+            .collect();
         {
-            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
             let new_status = Status {
-                restarts: s.restarts,
-                ..new_status
+                link,
+                error: error.clone(),
+                processes: processes.clone(),
+                devices,
+                restarts: st.restarts,
+                ..Default::default()
             };
-            if *s != new_status {
-                *s = new_status;
-                drop(s);
+            if *st != new_status {
+                *st = new_status;
+                drop(st);
                 notify();
             }
         }
 
-        let timeout = if conn.is_some() && machine.busy() {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_millis(200)
-        };
+        let busy = slots.iter().any(|s| s.machine.busy());
+        let timeout = Duration::from_millis(if busy { 1 } else { 100 });
         select! {
             recv(rx) -> cmd => match cmd {
                 Ok(Cmd::Config(c)) => {
@@ -374,15 +530,16 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     if config.profiles.is_empty() {
                         config.profiles = Config::default().profiles;
                     }
-                    profile = profile.min(config.profiles.len() - 1);
-                    machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-                    machine.input(extra, Instant::now());
-                    if let Some(c) = conn.as_mut()
-                        && c.applied != config.device
-                    {
-                        apply_settings(&c.pad, &config.device, &c.applied);
-                        c.applied = config.device.clone();
-                        c.info = read_info(&c.pad);
+                    for s in slots.iter_mut() {
+                        s.profile = s.profile.min(config.profiles.len() - 1);
+                        s.machine = Machine::new(&config.profiles[s.profile], &button_bits(&config));
+                        s.machine.input(s.extra, Instant::now());
+                        let wanted = config.settings_for(&s.serial).clone();
+                        if s.applied != wanted {
+                            apply_settings(&s.pad, &wanted, &s.applied);
+                            s.applied = wanted;
+                            s.info = read_info(&s.pad);
+                        }
                     }
                 }
                 Ok(Cmd::Processes { names, foreground: fg }) => {
@@ -394,114 +551,53 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                     foreground = fg;
                     processes = names;
                 }
-                Ok(Cmd::Test(steps)) => {
-                    if conn.is_some() {
-                        machine.play(steps, Instant::now());
+                Ok(Cmd::Test(serial, steps)) => {
+                    for s in slots.iter_mut().filter(|s| serial.as_deref().is_none_or(|x| x == &*s.serial)) {
+                        s.machine.play(steps.clone(), Instant::now());
                     }
                 }
                 Ok(Cmd::Shutdown) | Err(_) => break,
             },
             recv(in_rx) -> input => match input {
-                Ok(Input::Bits(bits, t)) => {
-                    extra = bits;
-                    if conn.is_some() {
-                        machine.input(bits, t);
+                Ok(Input::Bits(key, bits, t)) => {
+                    if let Some(s) = slots.iter_mut().find(|s| s.serial == key) {
+                        s.extra = bits;
+                        s.machine.input(bits, t);
                     }
                 }
-                Ok(Input::Lost(e)) => {
-                    if let Some(c) = conn.take() {
-                        c.close(false);
+                Ok(Input::Lost(key, e)) => {
+                    if let Some(i) = slots.iter().position(|s| s.serial == key) {
+                        crate::log::event(&format!("{key}: se perdió el control: {e}"));
+                        slots.remove(i).close(false);
+                        error = Some(format!("Se perdió un control: {e}"));
                     }
-                    crate::log::event(&format!("se perdió el control: {e}"));
-                    error = Some(format!("Se perdió el control: {e}"));
-                    machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-                    last_sent = Output::default();
-                    extra = 0;
                 }
                 Err(_) => {}
             },
             default(timeout) => {}
         }
 
-        let mut lost: Option<String> = None;
-        if let Some(c) = conn.as_mut() {
-            let out = machine.tick(Instant::now());
-            if out != last_sent {
-                match c.pad.send(&out) {
-                    Ok(()) => last_sent = out,
-                    Err(e) => lost = Some(format!("falló la inyección ({e})")),
+        // Service every controller; rebuild the ones that failed (next scan reopens them).
+        let mut i = 0;
+        while i < slots.len() {
+            if let Some(reason) = slots[i].service(&config) {
+                let s = slots.remove(i);
+                crate::log::event(&format!("{}: reconectando: {reason}", s.serial));
+                match reconnects.iter_mut().find(|(k, _)| *k == s.serial) {
+                    Some((_, n)) => *n += 1,
+                    None => reconnects.push((s.serial.clone(), 1)),
                 }
+                s.close(false);
+                error = Some(format!("Reconectando: {reason}"));
+                last_scan = None;
+            } else {
+                i += 1;
             }
-            if c.last_battery.elapsed() >= Duration::from_secs(60) {
-                c.info.battery = c.pad.get_prop(0x0f).map(|v| (v & 0xffff) / 10);
-                c.last_battery = Instant::now();
-            }
-            // Keepalive with ack every 2 s (4 s while a macro runs, to avoid stalling it). The ack tells us
-            // right away if the controller fell back to hardware mode (reset, sleep, USB suspend).
-            let every = Duration::from_secs(if machine.busy() { 4 } else { 2 });
-            if lost.is_none() && c.last_keepalive.elapsed() >= every {
-                c.last_keepalive = Instant::now();
-                let ack = c.pad.keepalive();
-                let dropped = match ack {
-                    Ack::Rejected(status) => Some(format!("keepalive rechazado (status {status:#04x})")),
-                    // The keepalive is acked even in hardware mode, so the mode must be read every time.
-                    Ack::Ok(_) => match c.pad.mode() {
-                        Some(2) | None => None,
-                        Some(m) => Some(format!("modo {m}")),
-                    },
-                    _ => None,
-                };
-                match ack {
-                    Ack::NoReply => {
-                        c.misses += 1;
-                        if c.misses >= 3 {
-                            lost = Some("el control dejó de responder".into());
-                        }
-                    }
-                    _ => c.misses = 0,
-                }
-                if let Some(why) = dropped {
-                    crate::log::event(&format!("el control salió del modo software ({why}); re-sincronizando"));
-                    let [l, r] = c.applied.rumble.unwrap_or([100, 100]);
-                    if c.pad.start_session(l, r) {
-                        apply_settings(
-                            &c.pad,
-                            &c.applied,
-                            &DeviceSettings {
-                                rumble: c.applied.rumble,
-                                ..Default::default()
-                            },
-                        );
-                        machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-                        last_sent = Output::default();
-                        let _ = c.pad.send(&last_sent);
-                        extra = 0;
-                        resyncs += 1;
-                    } else {
-                        lost = Some("no se pudo re-sincronizar".into());
-                    }
-                } else if let Some(color) = c.applied.color {
-                    // Software mode does not keep the light bar color on its own; refresh it.
-                    let _ = c.pad.set_color(color);
-                }
-            }
-        }
-        if let Some(reason) = lost
-            && let Some(c) = conn.take()
-        {
-            crate::log::event(&format!("reconectando: {reason}"));
-            reconnects += 1;
-            c.close(false);
-            error = Some(format!("Reconectando: {reason}"));
-            machine = Machine::new(&config.profiles[profile], &button_bits(&config));
-            last_sent = Output::default();
-            extra = 0;
-            last_attempt = None;
         }
     }
 
-    if let Some(c) = conn.take() {
-        c.close(true);
+    for s in slots.drain(..) {
+        s.close(true);
     }
     unsafe { timeEndPeriod(1) };
 }

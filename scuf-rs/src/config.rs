@@ -281,6 +281,41 @@ pub struct DeviceSettings {
     pub auto_off_min: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControllerConfig {
+    pub serial: String,
+    pub name: String,
+    /// Profile used by this controller; `None` = the global default / automatic switching.
+    #[serde(default)]
+    pub profile: Option<usize>,
+    #[serde(default)]
+    pub settings: DeviceSettings,
+}
+
+impl Config {
+    pub fn controller(&self, serial: &str) -> Option<&ControllerConfig> {
+        self.controllers.iter().find(|c| c.serial == serial)
+    }
+
+    /// The controller's entry, created on first use (inherits the global hardware settings).
+    pub fn controller_mut(&mut self, serial: &str) -> &mut ControllerConfig {
+        if let Some(i) = self.controllers.iter().position(|c| c.serial == serial) {
+            return &mut self.controllers[i];
+        }
+        self.controllers.push(ControllerConfig {
+            serial: serial.to_string(),
+            name: format!("Control {}", self.controllers.len() + 1),
+            profile: None,
+            settings: self.device.clone(),
+        });
+        self.controllers.last_mut().expect("just pushed")
+    }
+
+    pub fn settings_for(&self, serial: &str) -> &DeviceSettings {
+        self.controller(serial).map_or(&self.device, |c| &c.settings)
+    }
+}
+
 pub const CURVES: [(u8, &str); 4] = [(1, "Exponencial"), (2, "Lineal"), (3, "Dinámica"), (4, "Agresiva")];
 
 /// A macro stored in the library, reusable across buttons and profiles.
@@ -397,8 +432,12 @@ pub struct Config {
     pub active_profile: usize,
     #[serde(default)]
     pub library: Vec<SavedMacro>,
+    /// Hardware settings for controllers without their own entry in `controllers`.
     #[serde(default)]
     pub device: DeviceSettings,
+    /// Per-controller name, profile and hardware settings, by USB serial.
+    #[serde(default)]
+    pub controllers: Vec<ControllerConfig>,
     #[serde(default = "yes")]
     pub auto_switch: bool,
     /// While any of these processes runs, the app releases the controller completely.
@@ -498,6 +537,7 @@ impl Default for Config {
             active_profile: 0,
             library,
             device: DeviceSettings::default(),
+            controllers: vec![],
             auto_switch: true,
             protected_games: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             start_with_windows: false,

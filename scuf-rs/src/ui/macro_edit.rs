@@ -188,7 +188,8 @@ pub fn show(app: &mut App, ui: &mut Ui, target: MacroRef) {
             .on_hover_text("La ejecuta una vez de verdad (mirala en el Monitor). Requiere el control conectado.")
             .clicked()
         {
-            app.engine.send(crate::engine::Cmd::Test(steps.clone()));
+            app.engine
+                .send(crate::engine::Cmd::Test(app.sel_device.clone(), steps.clone()));
             app.preview = Some((target, Instant::now()));
         }
         if recording_here {

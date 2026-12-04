@@ -107,7 +107,45 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
     });
     ui.add_space(12.0);
 
-    let d: &mut DeviceSettings = &mut app.config.device;
+    // Per-controller settings (shared defaults when no controller is connected).
+    let serial = app.sel_device.clone();
+    if let Some(serial) = &serial {
+        let fallback_name = app.device_name(status, serial);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let profiles: Vec<String> = app.config.profiles.iter().map(|p| p.name.clone()).collect();
+            let new_entry = app.config.controller(serial).is_none();
+            let c = app.config.controller_mut(serial);
+            if new_entry {
+                c.name = fallback_name;
+            }
+            ui.horizontal(|ui| {
+                ui.label(theme::icon(icons::GAME, 16.0).color(theme::ACCENT));
+                ui.label(RichText::new("Nombre").color(theme::WEAK));
+                ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(180.0));
+                ui.add_space(20.0);
+                ui.label(RichText::new("Perfil de este control").color(theme::WEAK));
+                let current = c
+                    .profile
+                    .and_then(|i| profiles.get(i).cloned())
+                    .unwrap_or_else(|| "Automático / predeterminado".into());
+                egui::ComboBox::from_id_salt("ctl_profile")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.profile, None, "Automático / predeterminado");
+                        for (i, name) in profiles.iter().enumerate() {
+                            ui.selectable_value(&mut c.profile, Some(i), name);
+                        }
+                    });
+            });
+            ui.label(RichText::new(format!("Serie {serial}")).small().color(theme::WEAK));
+        });
+        ui.add_space(12.0);
+    }
+    let d: &mut DeviceSettings = match &serial {
+        Some(s) => &mut app.config.controller_mut(s).settings,
+        None => &mut app.config.device,
+    };
     ui.columns(2, |cols| {
         // Left column: light, rumble, power.
         let ui = &mut cols[0];

@@ -78,6 +78,8 @@ pub struct App {
     toasts: Vec<Toast>,
     last_status: Option<Status>,
     quitting: bool,
+    /// Serial of the controller the pages show.
+    pub sel_device: Option<String>,
 }
 
 impl App {
@@ -127,6 +129,7 @@ impl App {
             toasts: Vec::new(),
             last_status: None,
             quitting: false,
+            sel_device: None,
         }
     }
 
@@ -196,6 +199,24 @@ impl App {
     }
 
     /// Toasts and tray icon follow engine status changes.
+    /// Display name of a controller: the user's name for it, or "Control N".
+    pub fn device_name(&self, status: &Status, serial: &str) -> String {
+        self.config
+            .controller(serial)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "Control {}",
+                    status
+                        .devices
+                        .iter()
+                        .position(|d| d.serial == serial)
+                        .map_or(1, |i| i + 1)
+                )
+            })
+    }
+
+    /// Toasts and tray icon follow engine status changes. `status` is the global one.
     fn react_to_status(&mut self, status: &Status) {
         if let Some(tray) = &mut self.tray {
             tray.set_state(match status.link {
@@ -204,34 +225,107 @@ impl App {
                 _ => TrayState::Idle,
             });
         }
+        // Keep the selection on a connected controller.
+        if !self
+            .sel_device
+            .as_ref()
+            .is_some_and(|s| status.devices.iter().any(|d| &d.serial == s))
+        {
+            self.sel_device = status.devices.first().map(|d| d.serial.clone());
+        }
         let Some(prev) = self.last_status.replace(status.clone()) else {
             return;
         };
         if prev.link != status.link {
             match &status.link {
-                Link::Connected => self.toast(icons::GAME, theme::OK, "Control conectado"),
                 Link::Protected(g) => self.toast(icons::SHIELD, theme::WARN, format!("En pausa: {g} está abierto")),
                 Link::Icue => self.toast(icons::WARNING, theme::BAD, "iCUE está abierto: macros en pausa"),
                 Link::Disabled => self.toast(icons::PAUSE, theme::WEAK, "Macros desactivadas"),
-                Link::Searching if prev.link == Link::Connected => {
-                    self.toast(icons::WARNING, theme::WARN, "Control desconectado")
-                }
-                Link::Searching => {}
+                _ => {}
             }
         }
-        if status.resyncs > prev.resyncs {
-            self.toast(
-                icons::SYNC,
-                theme::ACCENT,
-                "Control re-sincronizado (había vuelto a modo hardware)",
+        for d in &status.devices {
+            let name = self.device_name(status, &d.serial);
+            match prev.devices.iter().find(|p| p.serial == d.serial) {
+                None => {
+                    let how = if d.wireless { " (receptor)" } else { "" };
+                    self.toast(icons::GAME, theme::OK, format!("{name} conectado{how}"));
+                }
+                Some(p) => {
+                    if d.resyncs > p.resyncs {
+                        self.toast(
+                            icons::SYNC,
+                            theme::ACCENT,
+                            format!("{name} re-sincronizado (había vuelto a modo hardware)"),
+                        );
+                    }
+                    if d.profile != p.profile
+                        && let Some(pr) = self.config.profiles.get(d.profile)
+                    {
+                        let pn = pr.name.clone();
+                        self.toast(icons::PROFILE, theme::ACCENT, format!("{name}: perfil {pn}"));
+                    }
+                }
+            }
+        }
+        for p in &prev.devices {
+            if !status.devices.iter().any(|d| d.serial == p.serial)
+                && matches!(status.link, Link::Connected | Link::Searching)
+            {
+                let name = self.device_name(&prev, &p.serial);
+                self.toast(icons::WARNING, theme::WARN, format!("{name} desconectado"));
+            }
+        }
+    }
+
+    /// Connected controllers; click to choose which one the pages show.
+    fn device_picker(&mut self, ui: &mut Ui, status: &Status) {
+        if status.devices.is_empty() {
+            return;
+        }
+        theme::section_title(ui, "Controles");
+        for d in &status.devices {
+            let selected = self.sel_device.as_deref() == Some(d.serial.as_str());
+            let name = self.device_name(status, &d.serial);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+            let p = ui.painter();
+            if selected || resp.hovered() {
+                p.rect_filled(
+                    rect,
+                    egui::CornerRadius::same(8),
+                    if selected { theme::ACCENT_DIM } else { theme::CARD },
+                );
+            }
+            let icon = if d.wireless { "\u{E701}" } else { icons::GAME };
+            let color = if selected { theme::ACCENT } else { theme::TEXT };
+            p.text(
+                rect.left_center() + egui::vec2(12.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                icon,
+                egui::FontId::new(15.0, egui::FontFamily::Name("icons".into())),
+                color,
             );
+            p.text(
+                rect.left_center() + egui::vec2(38.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                &name,
+                egui::FontId::proportional(14.0),
+                color,
+            );
+            if let Some(b) = d.info.battery {
+                p.text(
+                    rect.right_center() - egui::vec2(10.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{b} %"),
+                    egui::FontId::proportional(12.0),
+                    theme::WEAK,
+                );
+            }
+            if resp.clicked() {
+                self.sel_device = Some(d.serial.clone());
+            }
         }
-        if prev.profile != status.profile
-            && let Some(p) = self.config.profiles.get(status.profile)
-        {
-            let name = p.name.clone();
-            self.toast(icons::PROFILE, theme::ACCENT, format!("Perfil: {name}"));
-        }
+        ui.add_space(10.0);
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -284,6 +378,8 @@ impl App {
                 .show(ui, |ui| ui.label(theme::bold("v2", 11.5).color(theme::BG)));
         });
         ui.add_space(18.0);
+        let global = self.engine.status().clone();
+        self.device_picker(ui, &global);
 
         let mut indicator_y = None;
         for (page, icon, label) in [
@@ -401,7 +497,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let status = self.engine.status().clone();
+        let status = self.engine.status().view(self.sel_device.as_deref());
         let ctx = ui.ctx().clone();
         chrome::resize_edges(&ctx);
         egui::Panel::top("titlebar")

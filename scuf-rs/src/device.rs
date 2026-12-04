@@ -1,4 +1,5 @@
-//! Talks to the SCUF Envision Pro (wired, PID 0x434D) through its own driver. See HALLAZGOS.md.
+//! Talks to SCUF Envision Pro controllers (wired PID 0x434D, receiver 0x434E/0x5046) through SCUF's own
+//! driver. Several controllers at once: each is identified by its USB serial. See HALLAZGOS.md.
 //! col03 (HID 0xFF42): Bragi commands. col04: extra buttons in software mode. \\.\ScufOneCtl0: injection.
 
 use crate::config::Output;
@@ -8,7 +9,8 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CR_SUCCESS,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_IDW, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_Interface_ListW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -20,7 +22,8 @@ use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedR
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::core::GUID;
 
-const DEVICE: &str = "vid_2e95&pid_434d&mi_04";
+/// Wired controller, receiver (idle), receiver (controller paired and on).
+const PIDS: [(u16, bool); 3] = [(0x434d, false), (0x434e, true), (0x5046, true)];
 const HID_GUID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
 const IOCTL_INJECT: u32 = 0x22E848;
 const SOFTWARE_MODE: &[u8] = &[0x02, 0x08, 0x01, 0x03, 0x00, 0x02];
@@ -90,16 +93,145 @@ fn hid_paths() -> Vec<String> {
     }
 }
 
-fn find(col: &str) -> Option<String> {
-    let tag = format!("&{col}#");
-    hid_paths().into_iter().find(|p| {
-        let l = p.to_ascii_lowercase();
-        l.contains(DEVICE) && l.contains(&tag)
-    })
+/// A controller found on the system (not opened yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// USB serial of the device (controller, or receiver when wireless). Stable across reconnects.
+    pub serial: String,
+    pub wireless: bool,
+    col03: String,
+    col04: String,
+    /// Bragi link byte: 0x08 wired, 0x09 through the receiver.
+    link: u8,
 }
 
-pub fn is_present() -> bool {
-    find("col04").is_some()
+/// `\\?\hid#vid_2e95&pid_434d&mi_04&col03#9&21192933&0&0002#{guid}` → USB serial of the composite device.
+fn usb_serial(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('#').collect();
+    let instance = format!("HID\\{}\\{}", parts.get(1)?, parts.get(2)?).to_ascii_uppercase();
+    let w = wide(&instance);
+    unsafe {
+        let mut node = 0u32;
+        if CM_Locate_DevNodeW(&mut node, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return None;
+        }
+        // HID collection → USB interface (MI_04) → USB composite device.
+        for _ in 0..2 {
+            let mut parent = 0u32;
+            if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS {
+                return None;
+            }
+            node = parent;
+        }
+        let mut buf = [0u16; 256];
+        if CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let id = String::from_utf16_lossy(&buf[..len]);
+        id.rsplit('\\').next().map(|s| s.to_ascii_uppercase())
+    }
+}
+
+/// All connected controllers, grouped from their HID collections.
+pub fn discover() -> Vec<Found> {
+    let mut groups: Vec<(String, u16, Option<String>, Option<String>)> = Vec::new();
+    for path in hid_paths() {
+        let l = path.to_ascii_lowercase();
+        if !l.contains("vid_2e95") {
+            continue;
+        }
+        let Some(&(pid, _)) = PIDS.iter().find(|(pid, _)| l.contains(&format!("pid_{pid:04x}"))) else {
+            continue;
+        };
+        let col = if l.contains("&col03#") {
+            3
+        } else if l.contains("&col04#") {
+            4
+        } else {
+            continue;
+        };
+        // Same physical device = same instance prefix (`9&21192933&0`), differing only in the last part.
+        let instance = l.split('#').nth(2).unwrap_or("");
+        let key = format!("{pid:04x}:{}", instance.rsplit_once('&').map_or(instance, |(a, _)| a));
+        let idx = match groups.iter().position(|g| g.0 == key) {
+            Some(i) => i,
+            None => {
+                groups.push((key, pid, None, None));
+                groups.len() - 1
+            }
+        };
+        if col == 3 {
+            groups[idx].2 = Some(path);
+        } else {
+            groups[idx].3 = Some(path);
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(key, pid, col03, col04)| {
+            let (col03, col04) = (col03?, col04?);
+            let wireless = PIDS.iter().any(|(p, w)| *p == pid && *w);
+            let serial = usb_serial(&col03).unwrap_or(key);
+            Some(Found {
+                serial,
+                wireless,
+                col03,
+                col04,
+                link: if wireless { 0x09 } else { 0x08 },
+            })
+        })
+        .collect()
+}
+
+/// Serial reported by `\\.\ScufOneCtl<n>` (the injection IOCTL returns it as UTF-16).
+fn ctl_serial(h: &Handle) -> Option<String> {
+    let mut out = [0u8; 64];
+    let mut n = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h.0,
+            IOCTL_INJECT,
+            null(),
+            0,
+            out.as_mut_ptr() as *mut c_void,
+            64,
+            &mut n,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let units: Vec<u16> = out[..n as usize]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units).to_ascii_uppercase())
+}
+
+/// Opens the `ScufOneCtl<n>` whose serial matches; falls back to the first one not in `taken`.
+fn open_ctl(serial: &str, taken: &[String]) -> io::Result<(Handle, String)> {
+    let mut fallback = None;
+    for n in 0..5 {
+        let path = format!(r"\\.\ScufOneCtl{n}");
+        let Ok(h) = open(&path, GENERIC_READ | GENERIC_WRITE, 0) else {
+            continue;
+        };
+        if ctl_serial(&h).is_some_and(|s| s == serial) {
+            return Ok((h, path));
+        }
+        if fallback.is_none() && !taken.contains(&path) {
+            fallback = Some((h, path));
+        }
+    }
+    fallback.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no se encontró el canal ScufOneCtl del control",
+        )
+    })
 }
 
 fn write(h: &Handle, data: &[u8]) -> io::Result<()> {
@@ -160,24 +292,28 @@ pub struct Pad {
     reply_event: Handle,
     ctl: Handle,
     analog_flags: [u16; 6],
+    link: u8,
+    /// Which `\\.\ScufOneCtl<n>` this controller injects through.
+    pub ctl_path: String,
     /// Set when the controller was handed back (or is gone), so Drop does not touch it again.
     released: bool,
 }
 
 impl Pad {
-    pub fn open() -> io::Result<(Pad, Reader)> {
-        let missing = || io::Error::new(io::ErrorKind::NotFound, "control no encontrado");
-        let col03 = find("col03").ok_or_else(missing)?;
-        let cmd = open(&col03, GENERIC_READ | GENERIC_WRITE, 0)?;
-        let replies = open(&col03, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
-        let input = open(&find("col04").ok_or_else(missing)?, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
-        let ctl = open(r"\\.\ScufOneCtl0", GENERIC_READ | GENERIC_WRITE, 0)?;
+    /// `taken`: ScufOneCtl paths already used by other connected controllers.
+    pub fn open(dev: &Found, taken: &[String]) -> io::Result<(Pad, Reader)> {
+        let cmd = open(&dev.col03, GENERIC_READ | GENERIC_WRITE, 0)?;
+        let replies = open(&dev.col03, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
+        let input = open(&dev.col04, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
+        let (ctl, ctl_path) = open_ctl(&dev.serial, taken)?;
         let mut pad = Pad {
             cmd,
             replies,
             reply_event: new_event()?,
             ctl,
             analog_flags: [0; 6],
+            link: dev.link,
+            ctl_path,
             released: false,
         };
         // Like iCUE/ZeroCue: confirm the controller accepted software mode, retrying a few times.
@@ -274,6 +410,8 @@ impl Pad {
     fn command(&self, bytes: &[u8]) -> io::Result<()> {
         let mut buf = [0u8; 64];
         buf[..bytes.len()].copy_from_slice(bytes);
+        // Commands are written with the wired link byte; use this controller's (0x09 = receiver).
+        buf[1] = self.link;
         write(&self.cmd, &buf)
     }
 
@@ -366,7 +504,9 @@ pub fn stress(rounds: u32, log: impl Fn(&str)) -> (u32, u32, u32) {
     let reopen = |log: &dyn Fn(&str), i: u32| -> Option<Pad> {
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_secs(10) {
-            if let Ok((p, _)) = Pad::open() {
+            if let Some(dev) = discover().into_iter().next()
+                && let Ok((p, _)) = Pad::open(&dev, &[])
+            {
                 return Some(p);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
