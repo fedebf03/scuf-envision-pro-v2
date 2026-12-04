@@ -187,6 +187,13 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &Status) {
             } else {
                 current(ui, get(info, 0x02).map_or("—".into(), |raw| format!("brillo {} %", (raw * 100 / 660).min(100))));
             }
+            if get(info, 0x0b).is_some_and(|v| v != 0) {
+                ui.label(
+                    RichText::new("El modo eco está activo y apaga la tira (se activa con G5). Desactivalo en Energía.")
+                        .small()
+                        .color(theme::WARN),
+                );
+            }
         });
         ui.add_space(12.0);
         theme::card().show(ui, |ui| {

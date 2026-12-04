@@ -134,7 +134,9 @@ fn apply_settings(pad: &Pad, new: &DeviceSettings, old: &DeviceSettings) {
     if new.color != old.color
         && let Some(c) = new.color
     {
-        let _ = pad.set_color(c);
+        if !matches!(pad.set_color(c), Ack::Ok(_)) {
+            crate::log::event("el control no aceptó el color de la tira");
+        }
     }
     if new.brightness != old.brightness
         && let Some(b) = new.brightness

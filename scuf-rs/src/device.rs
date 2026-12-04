@@ -399,12 +399,19 @@ impl Pad {
     }
 
     /// Uniform color of the light bar (the bar has 9 LEDs; the firmware only takes one color).
-    pub fn set_color(&self, rgb: [u8; 3]) -> io::Result<()> {
+    /// The frame is a write to file handle 0, which must hold the RealTimeRgbLightings file
+    /// (FileId 1); if the write is not acked, (re)open it like iCUE does and retry.
+    pub fn set_color(&self, rgb: [u8; 3]) -> Ack {
         let mut b = vec![0x02, 0x08, 0x06, 0x00, 0x1b, 0x00, 0x00, 0x00];
         for c in rgb {
             b.extend(std::iter::repeat_n(c, 9));
         }
-        self.command(&b)
+        if let ack @ Ack::Ok(_) = self.request(&b) {
+            return ack;
+        }
+        let _ = self.request(&[0x02, 0x08, 0x05, 0x01, 0x00]);
+        let _ = self.request(&[0x02, 0x08, 0x0d, 0x00, 0x01]);
+        self.request(&b)
     }
 
     fn command(&self, bytes: &[u8]) -> io::Result<()> {
