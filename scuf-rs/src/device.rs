@@ -1,6 +1,7 @@
 //! Talks to SCUF Envision Pro controllers (wired PID 0x434D, receiver 0x434E/0x5046) through SCUF's own
 //! driver. Several controllers at once: each is identified by its USB serial. See HALLAZGOS.md.
-//! col03 (HID 0xFF42): Bragi commands. col04: extra buttons in software mode. \\.\ScufOneCtl0: injection.
+//! HID page 0xFF42 usage 1: Bragi commands (wired col03, receiver col02). Usage 2: extra buttons in software
+//! mode (wired col04, receiver col03). \\.\ScufOneCtl<n>: injection.
 
 use crate::config::Output;
 use std::ffi::c_void;
@@ -8,6 +9,9 @@ use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+    HIDP_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps,
+};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_IDW, CM_Get_Device_Interface_List_SizeW,
     CM_Get_Device_Interface_ListW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
@@ -93,6 +97,22 @@ fn hid_paths() -> Vec<String> {
     }
 }
 
+/// (usage page, usage) of a HID collection.
+fn hid_usage(path: &str) -> Option<(u16, u16)> {
+    let h = open(path, 0, 0).ok()?;
+    unsafe {
+        let mut pp = 0;
+        if HidD_GetPreparsedData(h.0, &mut pp) == 0 {
+            return None;
+        }
+        let mut caps: HIDP_CAPS = std::mem::zeroed();
+        let status = HidP_GetCaps(pp, &mut caps);
+        HidD_FreePreparsedData(pp);
+        // HIDP_STATUS_SUCCESS
+        (status == 0x0011_0000).then_some((caps.UsagePage, caps.Usage))
+    }
+}
+
 /// A controller found on the system (not opened yet).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -144,12 +164,11 @@ pub fn discover() -> Vec<Found> {
         let Some(&(pid, _)) = PIDS.iter().find(|(pid, _)| l.contains(&format!("pid_{pid:04x}"))) else {
             continue;
         };
-        let col = if l.contains("&col03#") {
-            3
-        } else if l.contains("&col04#") {
-            4
-        } else {
-            continue;
+        // The receiver lacks the headset collection, so collection numbers shift: go by usage instead.
+        let col = match hid_usage(&path) {
+            Some((0xff42, 1)) => 3,
+            Some((0xff42, 2)) => 4,
+            _ => continue,
         };
         // Same physical device = same instance prefix (`9&21192933&0`), differing only in the last part.
         let instance = l.split('#').nth(2).unwrap_or("");
@@ -357,14 +376,14 @@ impl Pad {
         while let Ok(Some(_)) = read_timeout(self.replies.0, self.reply_event.0, &mut buf, 0) {}
     }
 
-    /// Sends a command and waits (up to 150 ms) for the ack with the same opcode.
+    /// Sends a command and waits (up to 300 ms; ~80 ms through the receiver) for the ack with the same opcode.
     fn request(&self, bytes: &[u8]) -> Ack {
         self.drain();
         if self.command(bytes).is_err() {
             return Ack::NoReply;
         }
         let opcode = bytes[2];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
         let mut buf = [0u8; 65];
         while std::time::Instant::now() < deadline {
             match read_timeout(self.replies.0, self.reply_event.0, &mut buf, 50) {
