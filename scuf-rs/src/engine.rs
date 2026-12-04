@@ -41,9 +41,12 @@ pub enum Link {
 /// One connected controller.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeviceStatus {
+    /// Identity: the controller's own USB serial, also through a receiver once seen by cable.
     pub serial: String,
     pub name: String,
     pub wireless: bool,
+    /// Pairing id read from the controller (ties its receiver to it).
+    pub pairing: Option<String>,
     pub profile: usize,
     pub layer: u8,
     pub extra: u16,
@@ -133,10 +136,9 @@ fn read_info(pad: &Pad) -> DeviceInfo {
 fn apply_settings(pad: &Pad, new: &DeviceSettings, old: &DeviceSettings) {
     if new.color != old.color
         && let Some(c) = new.color
+        && !matches!(pad.set_color(c), Ack::Ok(_))
     {
-        if !matches!(pad.set_color(c), Ack::Ok(_)) {
-            crate::log::event("el control no aceptó el color de la tira");
-        }
+        crate::log::event("el control no aceptó el color de la tira");
     }
     if new.brightness != old.brightness
         && let Some(b) = new.brightness
@@ -249,8 +251,12 @@ fn button_bits(config: &Config) -> Vec<(String, u16)> {
 
 /// One connected controller with its own connection, macro machine and health state.
 struct Slot {
+    /// Identity used for configuration and status (see `DeviceStatus::serial`).
     serial: Arc<str>,
+    /// USB serial of the device actually connected (the receiver's when wireless).
+    usb: Arc<str>,
     wireless: bool,
+    pairing: Option<String>,
     pad: Pad,
     stop: Arc<AtomicBool>,
     reader: JoinHandle<()>,
@@ -274,9 +280,16 @@ struct Slot {
 }
 
 impl Slot {
-    fn open(dev: &device::Found, taken: &[String], input: Sender<Input>, config: &Config) -> std::io::Result<Slot> {
-        let (pad, reader) = Pad::open(dev, taken)?;
-        let settings = config.settings_for(&dev.serial).clone();
+    fn open(dev: &device::Found, input: Sender<Input>, config: &Config) -> std::io::Result<Slot> {
+        let (pad, reader) = Pad::open(dev)?;
+        let pairing = pad.pairing_id();
+        // Through a receiver, use the controller's own serial if it was ever connected by cable.
+        let identity = pairing
+            .as_deref()
+            .filter(|_| dev.wireless)
+            .and_then(|p| config.controllers.iter().find(|c| c.pairing.as_deref() == Some(p)))
+            .map_or(dev.serial.as_str(), |c| c.serial.as_str());
+        let settings = config.settings_for(identity).clone();
         // Pad::open already set rumble to 100/100.
         apply_settings(
             &pad,
@@ -287,7 +300,7 @@ impl Slot {
             },
         );
         let info = read_info(&pad);
-        let serial: Arc<str> = dev.serial.as_str().into();
+        let serial: Arc<str> = identity.into();
         let stop = Arc::new(AtomicBool::new(false));
         let (s, key) = (stop.clone(), serial.clone());
         let reader = std::thread::Builder::new().name("reader".into()).spawn(move || {
@@ -300,10 +313,12 @@ impl Slot {
                 let _ = input.send(Input::Lost(key, e.to_string()));
             }
         })?;
-        let profile = profile_for(config, &dev.serial, None, None);
+        let profile = profile_for(config, &serial, None, None);
         Ok(Slot {
             serial,
+            usb: dev.serial.as_str().into(),
             wireless: dev.wireless,
+            pairing,
             pad,
             stop,
             reader,
@@ -497,7 +512,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             // Unplugged controllers.
             let mut i = 0;
             while i < slots.len() {
-                if found.iter().any(|f| *f.serial == *slots[i].serial) {
+                if found.iter().any(|f| *f.serial == *slots[i].usb) {
                     i += 1;
                 } else {
                     let s = slots.remove(i);
@@ -508,11 +523,10 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
             // New controllers (retry a failed one every 2 s).
             failed.retain(|(_, t)| t.elapsed() < Duration::from_secs(2));
             for dev in found {
-                if slots.iter().any(|s| *s.serial == dev.serial) || failed.iter().any(|(f, _)| *f == dev.serial) {
+                if slots.iter().any(|s| *s.usb == dev.serial) || failed.iter().any(|(f, _)| *f == dev.serial) {
                     continue;
                 }
-                let taken: Vec<String> = slots.iter().map(|s| s.pad.ctl_path.clone()).collect();
-                match Slot::open(&dev, &taken, in_tx.clone(), &config) {
+                match Slot::open(&dev, in_tx.clone(), &config) {
                     Ok(s) => {
                         crate::log::event(&format!(
                             "{}: conectado{} (firmware {}, {})",
@@ -523,6 +537,10 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                         ));
                         slots.push(s);
                         error = None;
+                    }
+                    // A receiver whose controller is off or plugged in by cable has no injection channel.
+                    Err(e) if dev.wireless && e.kind() == std::io::ErrorKind::NotFound => {
+                        failed.push((dev.serial, Instant::now()));
                     }
                     Err(e) => {
                         crate::log::event(&format!("{}: no se pudo abrir: {e}", dev.serial));
@@ -551,6 +569,7 @@ fn run(mut config: Config, rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, notify
                 serial: s.serial.to_string(),
                 name: config.controller(&s.serial).map(|c| c.name.clone()).unwrap_or_default(),
                 wireless: s.wireless,
+                pairing: s.pairing.clone(),
                 profile: s.profile,
                 layer: s.machine.layer(),
                 extra: s.extra,

@@ -24,7 +24,7 @@ Fuera de alcance: firmware, emparejado del receptor, activación de perfiles onb
 
 ## Estado (2026-12-04)
 - Fase 1: hecha y probada (500/500 en `--stress`, caída forzada → re-sincroniza en < 2 s).
-- Fase 2: hecha; probada con 1 control por cable. Pendiente probar 3 controles y el receptor.
+- Fase 2: hecha; probada con 1 control por cable y por receptor (el mismo control se reconoce por su `PairingId`). Pendiente probar 3 controles a la vez.
 - Fase 3: deshacer/rehacer (Ctrl+Z/Ctrl+Y), revisión del sistema con "Arreglar", confirmación al eliminar, batería en la bandeja y aviso de batería baja. Curvas de 5 puntos descartadas (formato incompleto, riesgo).
 - Fase 4: cambio de perfil con S1+S2, color por perfil, acción "Tecla / mouse", medición de drift, cerrar con juego protegido.
 - Fase 5: copias diarias de la configuración, `instalar.ps1`, documentación.

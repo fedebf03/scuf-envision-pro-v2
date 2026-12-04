@@ -393,6 +393,9 @@ pub struct ControllerConfig {
     pub profile: Option<usize>,
     #[serde(default)]
     pub settings: DeviceSettings,
+    /// Pairing id seen by cable: a receiver reporting it is this controller.
+    #[serde(default)]
+    pub pairing: Option<String>,
 }
 
 impl Config {
@@ -410,6 +413,7 @@ impl Config {
             name: format!("Control {}", self.controllers.len() + 1),
             profile: None,
             settings: self.device.clone(),
+            pairing: None,
         });
         self.controllers.last_mut().expect("just pushed")
     }

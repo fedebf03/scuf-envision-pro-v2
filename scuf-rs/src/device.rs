@@ -135,21 +135,25 @@ fn usb_serial(path: &str) -> Option<String> {
         if CM_Locate_DevNodeW(&mut node, w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
             return None;
         }
-        // HID collection → USB interface (MI_04) → USB composite device.
-        for _ in 0..2 {
+        // Up to the USB device: HID collection → USB interface (MI_04) → composite device, or straight
+        // from the collection to the device when it has a single interface (idle receiver, PID 0x5046).
+        for _ in 0..3 {
             let mut parent = 0u32;
             if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS {
                 return None;
             }
             node = parent;
+            let mut buf = [0u16; 256];
+            if CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let id = String::from_utf16_lossy(&buf[..len]).to_ascii_uppercase();
+            if id.starts_with("USB\\") && !id.contains("&MI_") {
+                return id.rsplit('\\').next().map(String::from);
+            }
         }
-        let mut buf = [0u16; 256];
-        if CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
-            return None;
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let id = String::from_utf16_lossy(&buf[..len]);
-        id.rsplit('\\').next().map(|s| s.to_ascii_uppercase())
+        None
     }
 }
 
@@ -230,9 +234,9 @@ fn ctl_serial(h: &Handle) -> Option<String> {
     Some(String::from_utf16_lossy(&units).to_ascii_uppercase())
 }
 
-/// Opens the `ScufOneCtl<n>` whose serial matches; falls back to the first one not in `taken`.
-fn open_ctl(serial: &str, taken: &[String]) -> io::Result<(Handle, String)> {
-    let mut fallback = None;
+/// Opens the `ScufOneCtl<n>` whose serial matches. Never another device's channel: a receiver without its
+/// controller has none (NotFound), and taking a free one would inject into the wrong controller.
+fn open_ctl(serial: &str) -> io::Result<(Handle, String)> {
     for n in 0..5 {
         let path = format!(r"\\.\ScufOneCtl{n}");
         let Ok(h) = open(&path, GENERIC_READ | GENERIC_WRITE, 0) else {
@@ -241,16 +245,11 @@ fn open_ctl(serial: &str, taken: &[String]) -> io::Result<(Handle, String)> {
         if ctl_serial(&h).is_some_and(|s| s == serial) {
             return Ok((h, path));
         }
-        if fallback.is_none() && !taken.contains(&path) {
-            fallback = Some((h, path));
-        }
     }
-    fallback.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no se encontró el canal ScufOneCtl del control",
-        )
-    })
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no se encontró el canal ScufOneCtl del control",
+    ))
 }
 
 fn write(h: &Handle, data: &[u8]) -> io::Result<()> {
@@ -319,12 +318,11 @@ pub struct Pad {
 }
 
 impl Pad {
-    /// `taken`: ScufOneCtl paths already used by other connected controllers.
-    pub fn open(dev: &Found, taken: &[String]) -> io::Result<(Pad, Reader)> {
+    pub fn open(dev: &Found) -> io::Result<(Pad, Reader)> {
         let cmd = open(&dev.col03, GENERIC_READ | GENERIC_WRITE, 0)?;
         let replies = open(&dev.col03, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
         let input = open(&dev.col04, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
-        let (ctl, ctl_path) = open_ctl(&dev.serial, taken)?;
+        let (ctl, ctl_path) = open_ctl(&dev.serial)?;
         let mut pad = Pad {
             cmd,
             replies,
@@ -378,28 +376,43 @@ impl Pad {
 
     /// Sends a command and waits (up to 300 ms; ~80 ms through the receiver) for the ack with the same opcode.
     fn request(&self, bytes: &[u8]) -> Ack {
-        self.drain();
-        if self.command(bytes).is_err() {
-            return Ack::NoReply;
+        match self.request_raw(bytes) {
+            Some(buf) if buf[3] == 0 => Ack::Ok(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])),
+            Some(buf) => Ack::Rejected(buf[3]),
+            None => Ack::NoReply,
         }
+    }
+
+    /// Like `request`, returning the whole reply (`01 <link> <opcode> <status> <data…>`).
+    fn request_raw(&self, bytes: &[u8]) -> Option<[u8; 65]> {
+        self.drain();
+        self.command(bytes).ok()?;
         let opcode = bytes[2];
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
         let mut buf = [0u8; 65];
         while std::time::Instant::now() < deadline {
             match read_timeout(self.replies.0, self.reply_event.0, &mut buf, 50) {
-                Ok(Some(n)) if n >= 4 && buf[0] == 0x01 && buf[2] == opcode => {
-                    let value = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                    return if buf[3] == 0 {
-                        Ack::Ok(value)
-                    } else {
-                        Ack::Rejected(buf[3])
-                    };
-                }
+                Ok(Some(n)) if n >= 8 && buf[0] == 0x01 && buf[2] == opcode => return Some(buf),
                 Ok(_) => {}
-                Err(_) => return Ack::NoReply,
+                Err(_) => return None,
             }
         }
-        Ack::NoReply
+        None
+    }
+
+    /// Pairing id of the controller (Bragi file 5, 8 bytes) as hex. The same over the cable and through
+    /// its receiver, so it ties a receiver to the controller behind it. Uses file handle 1 (0 is the RGB).
+    pub fn pairing_id(&self) -> Option<String> {
+        if !matches!(self.request(&[0x02, 0x08, 0x0d, 0x01, 0x05, 0x00]), Ack::Ok(_)) {
+            return None;
+        }
+        let size = self.request_raw(&[0x02, 0x08, 0x09, 0x01]).filter(|b| b[3] == 0);
+        let data = self.request_raw(&[0x02, 0x08, 0x08, 0x01]).filter(|b| b[3] == 0);
+        let _ = self.request(&[0x02, 0x08, 0x05, 0x01, 0x01]);
+        let len = u16::from_le_bytes([size?[6], size?[7]]) as usize;
+        let data = data?;
+        let id = data.get(4..4 + len)?;
+        (len > 0 && id.iter().any(|&b| b != 0)).then(|| id.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// `02 08 01 <prop> 00 <value LE, width bytes>`
@@ -531,7 +544,7 @@ pub fn stress(rounds: u32, log: impl Fn(&str)) -> (u32, u32, u32) {
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_secs(10) {
             if let Some(dev) = discover().into_iter().next()
-                && let Ok((p, _)) = Pad::open(&dev, &[])
+                && let Ok((p, _)) = Pad::open(&dev)
             {
                 return Some(p);
             }

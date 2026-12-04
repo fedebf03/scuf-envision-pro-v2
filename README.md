@@ -9,7 +9,7 @@ Macros multi-botón para el **SCUF Envision Pro** (`2E95:434D`) en Windows, habl
 - **Perfiles** por juego (cambian solos con la ventana activa) o desde el control (S1+S2 un segundo), con color de tira por perfil.
 - **Biblioteca de macros** con importar/exportar (`.scufmacros`, `.scufperfil`), grabadora y prueba en el control.
 - **Ajustes del control**: color y brillo, vibración, curvas y zonas muertas de sticks y gatillos, eco y auto-apagado, medición de drift.
-- **Varios controles a la vez** (identificados por serial) y receptor inalámbrico (experimental).
+- **Varios controles a la vez**, cada uno por cable o por su receptor inalámbrico; el mismo control se reconoce de las dos formas.
 - **Robusto**: verifica el modo del control cada 2 s y re-sincroniza solo, reconecta, el motor se reinicia si falla, registro en `eventos.log`.
 - **Juegos protegidos**: con FC, Battlefield, Apex, CoD, Valorant, Fortnite o un antitrampas abierto suelta el control (o se cierra).
 - Bandeja del sistema, inicio con Windows, deshacer/rehacer, copias diarias de la configuración.

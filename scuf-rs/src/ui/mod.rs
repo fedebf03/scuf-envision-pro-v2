@@ -270,6 +270,25 @@ impl App {
 
     /// Toasts and tray icon follow engine status changes. `status` is the global one.
     fn react_to_status(&mut self, status: &Status) {
+        // Remember each wired controller's pairing id so its receiver maps to it later (not an undo step).
+        let mut paired = false;
+        for d in status.devices.iter().filter(|d| !d.wireless) {
+            let Some(p) = &d.pairing else { continue };
+            if self.config.controller(&d.serial).and_then(|c| c.pairing.as_ref()) == Some(p) {
+                continue;
+            }
+            for cfg in [&mut self.config, &mut self.saved] {
+                for c in cfg.controllers.iter_mut().filter(|c| c.pairing.as_ref() == Some(p)) {
+                    c.pairing = None; // re-paired to another controller
+                }
+                cfg.controller_mut(&d.serial).pairing = Some(p.clone());
+            }
+            paired = true;
+        }
+        if paired {
+            self.engine.send(Cmd::Config(Box::new(self.config.clone())));
+            let _ = config::save(&self.config);
+        }
         let detail: Vec<String> = status
             .devices
             .iter()

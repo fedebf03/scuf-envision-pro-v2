@@ -72,7 +72,7 @@ Toda la configuración vive en `%APPDATA%\ScufMacros\config.json` (con copias di
 | *Buscando control…* | Cable conectado, drivers de SCUF instalados (paso 1), iCUE cerrado |
 | *iCUE abierto* | Cerrar iCUE desde la bandeja → *Quit* |
 | Varios controles | Cada uno aparece en *Controles* (menú lateral); nombre, perfil y ajustes se guardan por control en la página *Control* |
-| Receptor inalámbrico | Soportado de forma experimental; si falla, *Ajustes → Copiar diagnóstico* |
+| Receptor inalámbrico | Funciona igual que por cable. Si el control se conectó alguna vez por cable en esa PC, por receptor se reconoce como el mismo (mismo nombre, perfil y ajustes); si no, aparece como un control nuevo. Si falla, *Ajustes → Copiar diagnóstico* |
 | Aparece *"Control re-sincronizado"* seguido | Revisar el paso 3 y mirar `%APPDATA%\ScufMacros\eventos.log` (anota cada caída, re-sincronización y reconexión con la hora) |
 | Las paletas no hacen nada después de cerrar el programa a la fuerza | Reconectar el cable, o abrir el programa y salir desde la bandeja (vuelve el control a modo hardware) |
 | No vibra | Abrir y cerrar el programa una vez; la vibración se habilita al conectar |
